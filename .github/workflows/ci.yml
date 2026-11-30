@@ -38,3 +38,29 @@ jobs:
 
       - name: Build the native daemon
         run: npm run build:rust
+
+  binaries:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: uartd-win32-x64
+            path: rust/target/release/uartd.exe
+          - os: ubuntu-latest
+            artifact: uartd-linux-x64
+            path: rust/target/release/uartd
+          - os: macos-latest
+            artifact: uartd-darwin-arm64
+            path: rust/target/release/uartd
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Release build
+        run: cargo build --release --manifest-path rust/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.path }}
+          if-no-files-found: error

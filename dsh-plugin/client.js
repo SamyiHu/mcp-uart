@@ -76,6 +76,8 @@ window.__ModuleLoader__.load({
         quick: [],
         /** Repeat-send state: interval timer handle plus its counters. */
         auto: { on: false, timer: 0, intervalMs: 500, count: 0, sent: 0 },
+        /** In-tape search: query, matched frames (newest render order) and cursor. */
+        search: { query: '', hits: [], index: -1, hitSeqs: new Set(), currentSeq: null },
         signals: { dtr: true, rts: true },
         busy: false,
         stream: null,
@@ -244,7 +246,8 @@ window.__ModuleLoader__.load({
       refs.tabMonitor = el('button', { class: 'uart-tab is-active', type: 'button', text: t('tabMonitor'), onclick: () => setTab('monitor') })
       refs.tabOrchestrator = el('button', { class: 'uart-tab', type: 'button', text: t('tabOrchestrator'), onclick: () => setTab('orchestrator') })
       refs.tabHistory = el('button', { class: 'uart-tab', type: 'button', text: t('tabHistory'), onclick: () => setTab('history') })
-      refs.tabs = el('div', { class: 'uart-tabs' }, refs.tabMonitor, refs.tabOrchestrator, refs.tabHistory)
+      refs.tabCapture = el('button', { class: 'uart-tab', type: 'button', text: t('tabCapture'), onclick: () => setTab('capture') })
+      refs.tabs = el('div', { class: 'uart-tabs' }, refs.tabMonitor, refs.tabOrchestrator, refs.tabHistory, refs.tabCapture)
 
       const header = el(
         'div',
@@ -500,6 +503,42 @@ window.__ModuleLoader__.load({
       refs.txCount = el('span', { class: 'uart-tally is-tx', text: t('tallyTx', { count: 0 }) })
       refs.tally = el('span', { class: 'uart-tally-group' }, refs.rxCount, refs.txCount)
 
+      // In-tape search: highlight matches, jump between them with Enter/Shift+Enter.
+      refs.searchInput = el('input', {
+        class: 'uart-input uart-search-input',
+        type: 'search',
+        placeholder: t('searchPlaceholder'),
+        oninput: (event) => { state.search.query = event.target.value; runSearch() },
+        onkeydown: (event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault()
+            jumpSearch(event.shiftKey ? -1 : 1)
+          } else if (event.key === 'Escape') {
+            event.preventDefault()
+            clearSearch()
+          }
+        },
+      })
+      refs.searchPrev = el('button', {
+        class: 'uart-button is-quiet', type: 'button', text: '↑', title: t('searchPrev'),
+        onclick: () => jumpSearch(-1),
+      })
+      refs.searchNext = el('button', {
+        class: 'uart-button is-quiet', type: 'button', text: '↓', title: t('searchNext'),
+        onclick: () => jumpSearch(1),
+      })
+      refs.searchCount = el('span', { class: 'uart-search-count', text: '' })
+      const searchBar = el(
+        'div',
+        { class: 'uart-search-bar' },
+        refs.searchInput,
+        refs.searchPrev,
+        refs.searchNext,
+        refs.searchCount,
+        el('span', { class: 'uart-spacer' }),
+        el('span', { class: 'uart-hint', text: t('searchHint') }),
+      )
+
       const tapeHead = el(
         'div',
         { class: 'uart-tape-head' },
@@ -528,11 +567,11 @@ window.__ModuleLoader__.load({
           el('label', { class: 'uart-toggle' }, refs.ascii, t('ascii')),
           el('label', { class: 'uart-toggle' }, refs.follow, t('follow')),
         ),
+        searchBar,
       )
 
       refs.tape = el('div', { class: 'uart-tape' })
       const tapeCard = el('div', { class: 'uart-card uart-tape-card' }, tapeHead, refs.tape)
-
       // composer ----------------------------------------------------------------
       refs.sendText = el('textarea', {
         class: 'uart-textarea',
@@ -787,9 +826,51 @@ window.__ModuleLoader__.load({
         ),
       )
 
+      // capture / timeline tab: the same primitives the agent calls, for humans -----
+      refs.capSend = el('input', { class: 'uart-input', placeholder: t('capSendPlaceholder') })
+      refs.capFrames = el('input', { class: 'uart-input', type: 'number', min: '1', placeholder: 'N', style: { width: '70px' } })
+      refs.capBytes = el('input', { class: 'uart-input', type: 'number', min: '1', placeholder: 'N', style: { width: '70px' } })
+      refs.capUntil = el('input', { class: 'uart-input', placeholder: 'FF0D0A', style: { width: '110px' } })
+      refs.capTimeout = el('input', { class: 'uart-input', type: 'number', min: '50', value: '3000', style: { width: '84px' } })
+      refs.capSilence = el('input', { class: 'uart-input', type: 'number', min: '0', placeholder: '—', style: { width: '84px' } })
+      refs.capRun = el('button', { class: 'uart-button is-primary', type: 'button', text: t('capRun'), onclick: () => runCapture() })
+      refs.capTimeline = el('textarea', {
+        class: 'uart-textarea',
+        style: { minHeight: '96px' },
+        placeholder: t('capTimelinePlaceholder'),
+      })
+      refs.capTimelineRun = el('button', { class: 'uart-button', type: 'button', text: t('capTimelineRun'), onclick: () => runTimeline() })
+      refs.capOutput = el('pre', { class: 'uart-capture-output', text: '' })
+
+      const captureBody = el(
+        'div',
+        { class: 'uart-body uart-capture-body', style: { display: 'none' } },
+        el(
+          'div',
+          { class: 'uart-card uart-tape-card', style: { flex: '1 1 auto', minWidth: 0, gap: '8px' } },
+          el('div', { class: 'uart-tape-row' },
+            el('label', { class: 'uart-label', text: t('capLabelSend') }), refs.capSend,
+            el('label', { class: 'uart-label', text: t('capLabelFrames') }), refs.capFrames,
+            el('label', { class: 'uart-label', text: t('capLabelBytes') }), refs.capBytes,
+            el('label', { class: 'uart-label', text: t('capLabelUntil') }), refs.capUntil,
+          ),
+          el('div', { class: 'uart-tape-row' },
+            el('label', { class: 'uart-label', text: t('capLabelTimeout') }), refs.capTimeout,
+            el('label', { class: 'uart-label', text: t('capLabelSilence') }), refs.capSilence,
+            refs.capRun,
+          ),
+          el('div', { class: 'uart-tape-row' },
+            el('label', { class: 'uart-label', text: t('capLabelTimeline') }), refs.capTimelineRun,
+            el('span', { class: 'uart-hint', text: t('capTimelineHint') }),
+          ),
+          refs.capTimeline,
+          refs.capOutput,
+        ),
+      )
+
       refs.railGrip = el('div', { class: 'uart-grip', title: t('dragDivider') })
       refs.body = el('div', { class: 'uart-body is-monitor' }, rail, refs.railGrip, el('div', { class: 'uart-main' }, tapeCard, composer))
-      root.append(header, refs.owner, refs.banner, refs.body, orchestratorBody, historyBody)
+      root.append(header, refs.owner, refs.banner, refs.body, orchestratorBody, historyBody, captureBody)
 
       // ── rendering ────────────────────────────────────────────────────────────
       /**
@@ -817,13 +898,91 @@ window.__ModuleLoader__.load({
         return true
       }
 
+      // ── in-tape search ────────────────────────────────────────────────────────
+      function updateSearchCount() {
+        const total = state.search.hits.length
+        if (total === 0) {
+          refs.searchCount.textContent = state.search.query.trim() ? t('searchNoMatch') : ''
+          refs.searchCount.classList.toggle('is-empty', Boolean(state.search.query.trim()))
+          return
+        }
+        refs.searchCount.textContent = `${state.search.index + 1}/${total}`
+        refs.searchCount.classList.remove('is-empty')
+      }
+
+      function applySearch(focusIndex) {
+        const query = state.search.query.trim()
+        if (query.length === 0) {
+          state.search.hits = []
+          state.search.hitSeqs = new Set()
+          state.search.index = -1
+          state.search.currentSeq = null
+          renderTape()
+          updateSearchCount()
+          return
+        }
+        const needle = query.toLowerCase()
+        const hexNeedle = query.replace(/\s+/g, '').toUpperCase()
+        const hits = currentFrames().filter((frame) => (
+          frameText(frame).toLowerCase().includes(needle)
+          || String(frame.raw ?? '').toUpperCase().includes(hexNeedle)
+        ))
+        state.search.hits = hits
+        state.search.hitSeqs = new Set(hits.map((frame) => frame.seq))
+        if (hits.length === 0) {
+          state.search.index = -1
+          state.search.currentSeq = null
+        } else {
+          state.search.index = Math.min(Math.max(focusIndex, 0), hits.length - 1)
+          state.search.currentSeq = hits[state.search.index].seq
+        }
+        renderTape()
+        scrollToCurrentHit()
+        updateSearchCount()
+      }
+
+      function runSearch() {
+        applySearch(state.search.hits.length === 0 ? 0 : state.search.index)
+      }
+
+      function jumpSearch(step) {
+        const total = state.search.hits.length
+        if (total === 0) {
+          runSearch()
+          return
+        }
+        const next = (state.search.index + step + total) % total
+        applySearch(next)
+      }
+
+      function clearSearch() {
+        state.search.query = ''
+        refs.searchInput.value = ''
+        applySearch(-1)
+      }
+
+      function scrollToCurrentHit() {
+        if (state.search.currentSeq === null) return
+        const row = refs.tape.querySelector(`[data-seq="${state.search.currentSeq}"]`)
+        if (!row) return
+        const top = row.offsetTop - refs.tape.clientHeight / 2 + row.offsetHeight / 2
+        refs.tape.scrollTop = Math.max(0, top)
+      }
+
       function frameRow(frame) {
         const isTx = frame.direction === 'tx'
         const hasHex = state.showHex
         const hasAscii = state.showAscii || !hasHex
+        const searching = state.search.hitSeqs.size > 0
+        const isHit = searching && state.search.hitSeqs.has(frame.seq)
+        const isCurrent = isHit && state.search.currentSeq === frame.seq
         const row = el(
           'div',
-          { class: `uart-frame ${isTx ? 'is-tx' : 'is-rx'}${hasHex ? ' has-hex' : ' no-hex'}${hasAscii ? ' has-ascii' : ' no-ascii'}` },
+          {
+            class: `uart-frame ${isTx ? 'is-tx' : 'is-rx'}${hasHex ? ' has-hex' : ' no-hex'}${hasAscii ? ' has-ascii' : ' no-ascii'}`
+              + `${isHit ? ' is-hit' : ''}${isCurrent ? ' is-current-hit' : ''}`,
+            'data-seq': String(frame.seq ?? ''),
+          },
           el('span', { class: 'uart-time', text: frameTime(frame) }),
           el('span', { class: 'uart-dir', text: isTx ? 'TX' : 'RX' }),
           el('span', { class: 'uart-len', text: `${frame.length}B` }),
@@ -1180,13 +1339,15 @@ window.__ModuleLoader__.load({
 
       function setTab(kind) {
         if (kind === 'orchestrator' && !state.orchestrator.available) return
-        state.tab = kind === 'history' ? 'history' : kind === 'orchestrator' ? 'orchestrator' : 'monitor'
+        state.tab = ['history', 'orchestrator', 'capture'].includes(kind) ? kind : 'monitor'
         refs.tabMonitor.classList.toggle('is-active', state.tab === 'monitor')
         refs.tabOrchestrator.classList.toggle('is-active', state.tab === 'orchestrator')
         refs.tabHistory.classList.toggle('is-active', state.tab === 'history')
+        refs.tabCapture.classList.toggle('is-active', state.tab === 'capture')
         refs.body.style.display = state.tab === 'monitor' ? '' : 'none'
         orchestratorBody.style.display = state.tab === 'orchestrator' ? '' : 'none'
         historyBody.style.display = state.tab === 'history' ? '' : 'none'
+        captureBody.style.display = state.tab === 'capture' ? '' : 'none'
         if (state.tab === 'orchestrator') refreshOrchestrator()
         if (state.tab === 'history') loadHistory()
       }
@@ -1790,6 +1951,114 @@ window.__ModuleLoader__.load({
         }
       }
 
+      // ── capture / timeline (same primitives the agent uses) ──────────────────
+      function formatCaptureText(data) {
+        const frames = Array.isArray(data?.frames) ? data.frames : []
+        const head = t('capResultHead', {
+          count: data?.frameCount ?? frames.length,
+          bytes: data?.totalBytes ?? 0,
+          elapsed: data?.elapsedMs ?? 0,
+          reason: data?.reason ?? '?',
+        })
+        const lines = frames.map((frame) => `+${String(frame.tMs ?? 0).padStart(5)}ms  `
+          + `${String(frame.direction ?? '').toUpperCase().padEnd(2)}  `
+          + `${String(frame.raw ?? '').padEnd(24)}  ${frame.data ?? ''}`)
+        return [head, ...lines].join('\n')
+      }
+
+      function formatTimelineText(data) {
+        const summary = data?.summary ?? {}
+        const lines = [t('capTimelineHead', {
+          steps: summary.stepCount ?? 0,
+          frames: summary.frameCount ?? 0,
+          elapsed: data?.elapsedMs ?? 0,
+          jitter: summary.jitterMaxMs ?? 0,
+        })]
+        for (const step of Array.isArray(data?.steps) ? data.steps : []) {
+          lines.push(`[${step.i}] ${step.action}  ${step.plannedMs}ms → ${step.actualMs}ms (+${step.jitterMs})`
+            + `${step.mark ? `  mark=${step.mark}` : ''}${step.error ? `  ERROR ${step.error}` : ''}`)
+        }
+        for (const frame of Array.isArray(data?.frames) ? data.frames : []) {
+          lines.push(`+${String(frame.tMs ?? 0).padStart(5)}ms (step ${frame.afterStep}) `
+            + `${String(frame.direction ?? '').toUpperCase().padEnd(2)}  ${frame.raw ?? ''}  ${frame.data ?? ''}`)
+        }
+        return lines.join('\n')
+      }
+
+      async function runCapture() {
+        if (!state.connected) {
+          notify({ tone: 'info', text: t('autoNeedsConnection') })
+          return
+        }
+        const stop = {}
+        const frames = Number(refs.capFrames.value)
+        if (frames > 0) stop.frames = frames
+        const bytes = Number(refs.capBytes.value)
+        if (bytes > 0) stop.bytes = bytes
+        const untilHex = refs.capUntil.value.trim()
+        if (untilHex) stop.untilHex = untilHex
+        const body = { timeoutMs: Number(refs.capTimeout.value) || 3000, stop }
+        const silence = Number(refs.capSilence.value)
+        if (silence > 0) body.silenceMs = silence
+        const send = refs.capSend.value.trim()
+        if (send) body.send = { data: send }
+
+        refs.capRun.disabled = true
+        refs.capOutput.textContent = t('capRunning')
+        try {
+          const data = await postJson('api/capture', body)
+          refs.capOutput.textContent = formatCaptureText(data)
+        } catch (error) {
+          refs.capOutput.textContent = t('capFailed', { reason: errorText(error) })
+        } finally {
+          refs.capRun.disabled = false
+        }
+      }
+
+      /** Parse "0: AT+RST" / "200: mark boot" / "250: hex AA55" / "300: wait 500". */
+      function parseTimeline(text) {
+        const steps = []
+        for (const rawLine of text.split('\n')) {
+          const line = rawLine.trim()
+          if (line.length === 0 || line.startsWith('#')) continue
+          const match = line.match(/^(\d+)\s*:\s*(.+)$/)
+          if (!match) throw new Error(t('capTimelineBadLine', { line }))
+          const atMs = Number(match[1])
+          const rest = match[2].trim()
+          if (rest.startsWith('mark ')) steps.push({ atMs, mark: rest.slice(5).trim() })
+          else if (rest.startsWith('hex ')) steps.push({ atMs, send: { hex: rest.slice(4).trim() } })
+          else if (rest.startsWith('wait ')) steps.push({ atMs, wait: { timeoutMs: Number(rest.slice(5)) || 100 } })
+          else steps.push({ atMs, send: { data: rest } })
+        }
+        if (steps.length === 0) throw new Error(t('capTimelineEmpty'))
+        return steps
+      }
+
+      async function runTimeline() {
+        if (!state.connected) {
+          notify({ tone: 'info', text: t('autoNeedsConnection') })
+          return
+        }
+        let steps
+        try {
+          steps = parseTimeline(refs.capTimeline.value)
+        } catch (error) {
+          refs.capOutput.textContent = errorText(error)
+          return
+        }
+        const last = steps[steps.length - 1].atMs
+        refs.capTimelineRun.disabled = true
+        refs.capOutput.textContent = t('capTimelineRunning')
+        try {
+          const data = await postJson('api/timeline', { steps, timeoutMs: last + 3000, tailMs: 200 })
+          refs.capOutput.textContent = formatTimelineText(data)
+        } catch (error) {
+          refs.capOutput.textContent = t('capFailed', { reason: errorText(error) })
+        } finally {
+          refs.capTimelineRun.disabled = false
+        }
+      }
+
       // ── quick commands ────────────────────────────────────────────────────────
       function renderQuick() {
         refs.quickBar.textContent = ''
@@ -2013,6 +2282,13 @@ window.__ModuleLoader__.load({
       syncHexToggle()
       applyColumnWidths()
       observeSize()
+      window.addEventListener('keydown', (event) => {
+        if ((event.ctrlKey || event.metaKey) && String(event.key).toLowerCase() === 'f') {
+          event.preventDefault()
+          refs.searchInput.focus()
+          refs.searchInput.select()
+        }
+      })
       bindGrip(
         refs.railGrip,
         () => state.railWidth,
@@ -2131,6 +2407,31 @@ window.__ModuleLoader__.load({
       emptyFilteredBody: '放宽过滤条件试试。',
       sendPlaceholder: '输入要发送的数据…',
       sendHint: 'Ctrl+Enter 发送',
+      searchPlaceholder: '在帧里搜索（文本或 HEX）',
+      searchPrev: '上一个匹配',
+      searchNext: '下一个匹配',
+      searchHint: 'Ctrl+F 搜索 · Enter 下一个 · Esc 清除',
+      searchNoMatch: '无匹配',
+      tabCapture: '采集',
+      capLabelSend: '发送',
+      capSendPlaceholder: '可选：采集前先发这条',
+      capLabelFrames: '帧数',
+      capLabelBytes: '字节',
+      capLabelUntil: '结束标志',
+      capLabelTimeout: '超时(ms)',
+      capLabelSilence: '静默(ms)',
+      capLabelTimeline: '时序计划',
+      capRun: '开始采集',
+      capTimelineRun: '执行时序',
+      capTimelineHint: '每行：0: AT+RST · 200: mark boot · 250: hex AA55 · 300: wait 500',
+      capTimelinePlaceholder: '0: AT+RST\n200: mark boot\n250: hex AA55\n300: wait 500',
+      capRunning: '采集中…',
+      capTimelineRunning: '执行中…',
+      capFailed: '失败：{reason}',
+      capResultHead: '采集 {count} 帧 / {bytes}B / {elapsed}ms（{reason}）',
+      capTimelineHead: '时序 {steps} 步 / {frames} 帧 / {elapsed}ms · 最大抖动 {jitter}ms',
+      capTimelineBadLine: '无法解析这一行：{line}',
+      capTimelineEmpty: '时序计划是空的',
       exportCsv: '导出 CSV',
       exportJson: '导出 JSON',
       exportHint: '导出当前过滤后的帧',
@@ -2289,6 +2590,31 @@ window.__ModuleLoader__.load({
       emptyFilteredBody: 'Try a looser filter.',
       sendPlaceholder: 'Type data to send…',
       sendHint: 'Ctrl+Enter sends',
+      searchPlaceholder: 'Search frames (text or HEX)',
+      searchPrev: 'Previous match',
+      searchNext: 'Next match',
+      searchHint: 'Ctrl+F to search · Enter next · Esc clears',
+      searchNoMatch: 'no match',
+      tabCapture: 'Capture',
+      capLabelSend: 'Send',
+      capSendPlaceholder: 'Optional: send this first',
+      capLabelFrames: 'Frames',
+      capLabelBytes: 'Bytes',
+      capLabelUntil: 'Until',
+      capLabelTimeout: 'Timeout (ms)',
+      capLabelSilence: 'Silence (ms)',
+      capLabelTimeline: 'Timeline',
+      capRun: 'Capture now',
+      capTimelineRun: 'Run timeline',
+      capTimelineHint: 'One per line: 0: AT+RST · 200: mark boot · 250: hex AA55 · 300: wait 500',
+      capTimelinePlaceholder: '0: AT+RST\n200: mark boot\n250: hex AA55\n300: wait 500',
+      capRunning: 'Capturing…',
+      capTimelineRunning: 'Running…',
+      capFailed: 'Failed: {reason}',
+      capResultHead: 'captured {count} frame(s) / {bytes}B / {elapsed}ms ({reason})',
+      capTimelineHead: 'timeline {steps} steps / {frames} frames / {elapsed}ms · max jitter {jitter}ms',
+      capTimelineBadLine: 'cannot parse line: {line}',
+      capTimelineEmpty: 'the timeline is empty',
       exportCsv: 'Export CSV',
       exportJson: 'Export JSON',
       exportHint: 'Export the frames that pass the current filter',
@@ -2602,8 +2928,7 @@ window.__ModuleLoader__.load({
     .uart-textarea::placeholder { color: var(--uart-ink-3); opacity: 1; }
     .uart-composer-side { display: flex; flex-direction: column; gap: 6px; align-items: stretch; flex: none; }
     .uart-hint { color: var(--uart-text-2); font-size: 10.5px; text-align: right; white-space: nowrap; }
-    .uart-quick { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; }
-    .uart-quick-chip {
+    .uart-quick { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; }.uart-quick-chip {
       display: inline-flex; align-items: center; gap: 4px;
       max-width: 220px; padding: 3px 8px;
       border: 1px solid var(--uart-border); border-radius: 999px;
@@ -2622,6 +2947,21 @@ window.__ModuleLoader__.load({
     .uart-quick-add:hover { border-color: var(--uart-accent); color: var(--uart-accent); }
     .uart-auto-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
     .uart-auto-row .uart-label { font-size: 10.5px; }
+    .uart-search-bar { display: flex; align-items: center; gap: 6px; padding: 4px 10px 6px; }
+    .uart-search-input { flex: 0 1 260px; height: 24px; font-size: 11.5px; }
+    .uart-search-count { font-size: 11px; color: var(--uart-text-2); font-variant-numeric: tabular-nums; }
+    .uart-search-count.is-empty { color: var(--uart-error); }
+    .uart-capture-body { display: flex; flex-direction: column; gap: 8px; overflow: auto; }
+    .uart-capture-body .uart-tape-row { gap: 8px; flex-wrap: wrap; align-items: center; }
+    .uart-capture-output {
+      margin: 0; padding: 10px 12px; min-height: 120px;
+      border: 1px solid var(--uart-border); border-radius: 8px;
+      background: var(--uart-bg); color: var(--uart-text);
+      font: 11.5px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      white-space: pre; overflow: auto;
+    }
+    .uart-frame.is-hit { background: color-mix(in srgb, var(--uart-accent) 12%, transparent); }
+    .uart-frame.is-current-hit { background: color-mix(in srgb, var(--uart-accent) 26%, transparent); outline: 1px solid color-mix(in srgb, var(--uart-accent) 55%, transparent); }
     .uart-banner { display: flex; align-items: center; gap: 8px; padding: 7px 12px; border-radius: 9px; border: 1px solid var(--uart-border); background: transparent; font-size: 12px; }
     .uart-banner.is-ok { border-color: color-mix(in srgb, var(--uart-ok) 40%, transparent); background: color-mix(in srgb, var(--uart-ok) 8%, transparent); }
     .uart-banner.is-error { border-color: color-mix(in srgb, var(--uart-danger) 40%, transparent); background: color-mix(in srgb, var(--uart-danger) 7%, transparent); }

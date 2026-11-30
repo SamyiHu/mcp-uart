@@ -28,7 +28,7 @@ function check(name, fn) {
 function assert(cond, msg) { if (!cond) throw new Error(msg) }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-const hub = spawn(process.execPath, ['test/fake-hub-server.mjs', String(HUB_PORT)], { stdio: 'ignore' })
+const hub = spawn(process.execPath, ['test/helpers/ui-stub-hub.mjs', String(HUB_PORT)], { stdio: 'ignore' })
 const chromePort = 9700 + Math.floor(Math.random() * 40)
 const profile = mkdtempSync(join(tmpdir(), 'ui-quick-'))
 const chrome = spawn(CHROME, ['--headless=new', '--disable-gpu', '--no-first-run',
@@ -97,6 +97,99 @@ try {
     await sleep(3000)
     const raw = await evaluate(`JSON.stringify([...document.querySelectorAll('.uart-quick-chip')].map(c => c.textContent.replace('×','').trim()))`)
     assert(JSON.parse(raw).includes('测试指令'), 'chip lost after reload')
+  })
+
+  await check('in-tape search highlights and jumps', async () => {
+    // Connect so the fake hub starts streaming the PING frames we search for.
+    await evaluate(`(() => {
+      const input = document.querySelector('#uart-path')
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+      setter.call(input, 'COM1')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      const connect = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === '连接' && !b.disabled)
+      if (connect) connect.click()
+      return true
+    })()`)
+    await sleep(2500)
+
+    const raw = await evaluate(`(() => {
+      const input = document.querySelector('.uart-search-input')
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+      setter.call(input, 'PING')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      const hits = document.querySelectorAll('.uart-frame.is-hit').length
+      const current = document.querySelectorAll('.uart-frame.is-current-hit').length
+      const count = document.querySelector('.uart-search-count')?.textContent ?? ''
+      return JSON.stringify({ hits, current, count })
+    })()`)
+    const { hits, current, count } = JSON.parse(raw)
+    assert(hits > 0, 'no rows highlighted')
+    assert(current === 1, `expected exactly one current hit, got ${current}`)
+    assert(/^\d+\/\d+$/.test(count), `unexpected counter: ${count}`)
+
+    const before = count
+    const afterRaw = await evaluate(`(() => {
+      const input = document.querySelector('.uart-search-input')
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+      return document.querySelector('.uart-search-count')?.textContent ?? ''
+    })()`)
+    assert(afterRaw !== before || afterRaw.endsWith('/1'), `jump did not advance: ${before} -> ${afterRaw}`)
+
+    const cleared = await evaluate(`(() => {
+      const input = document.querySelector('.uart-search-input')
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      return document.querySelectorAll('.uart-frame.is-hit').length
+    })()`)
+    assert(cleared === 0, 'Escape did not clear the highlight')
+  })
+
+  await check('a search with no match reports it', async () => {
+    const raw = await evaluate(`(() => {
+      const input = document.querySelector('.uart-search-input')
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+      setter.call(input, 'ZZZZ-NOT-PRESENT')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      return document.querySelector('.uart-search-count')?.textContent ?? ''
+    })()`)
+    assert(raw.includes('无匹配'), `expected a no-match label, got "${raw}"`)
+  })
+
+  await check('the capture tab runs a real capture', async () => {
+    const opened = await evaluate(`(() => {
+      const tab = [...document.querySelectorAll('.uart-tab')].find(b => b.textContent.trim() === '采集')
+      if (!tab) return 'no-tab'
+      tab.click()
+      const frames = document.querySelector('.uart-capture-body input[type=number]')
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+      setter.call(frames, '2')
+      frames.dispatchEvent(new Event('input', { bubbles: true }))
+      const run = [...document.querySelectorAll('.uart-capture-body button')].find(b => b.textContent.includes('开始采集'))
+      if (!run) return 'no-button'
+      run.click()
+      return 'clicked'
+    })()`)
+    assert(opened === 'clicked', `capture tab not usable: ${opened}`)
+    await sleep(2500)
+    const output = await evaluate(`document.querySelector('.uart-capture-output')?.textContent ?? ''`)
+    assert(/采集\s+\d+\s+帧|reason=/.test(output), `unexpected capture output: ${output.slice(0, 120)}`)
+  })
+
+  await check('the timeline editor reports step jitter', async () => {
+    const ran = await evaluate(`(() => {
+      const area = document.querySelector('.uart-capture-body textarea')
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+      setter.call(area, '0: mark start\\n50: mark mid\\n100: mark end')
+      area.dispatchEvent(new Event('input', { bubbles: true }))
+      const run = [...document.querySelectorAll('.uart-capture-body button')].find(b => b.textContent.includes('执行时序'))
+      if (!run) return 'no-button'
+      run.click()
+      return 'clicked'
+    })()`)
+    assert(ran === 'clicked', `timeline editor not usable: ${ran}`)
+    await sleep(2500)
+    const output = await evaluate(`document.querySelector('.uart-capture-output')?.textContent ?? ''`)
+    assert(/抖动|jitter/.test(output), `unexpected timeline output: ${output.slice(0, 160)}`)
+    assert(/\(step 0\)|\(step 1\)|mark=/.test(output) || /0ms →/.test(output), `missing step detail: ${output.slice(0, 160)}`)
   })
 
   ws.close()

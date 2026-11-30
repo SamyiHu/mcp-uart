@@ -89,6 +89,11 @@ node test/fake-hub-server.mjs 8795 %TEMP%/mcp-uart-fake/hub.json       # synthet
 npm install -g mcp-uart
 ```
 
+The package ships a prebuilt native daemon for Windows x64. On other platforms
+`scripts/ensure-uartd.mjs` builds it once with cargo (needs a Rust toolchain);
+CI publishes `linux-x64` and `darwin-arm64` binaries as artifacts, so a release
+can vendor them under `bin/<platform>-<arch>/`.
+
 ### From source
 
 ```bash
@@ -96,6 +101,7 @@ git clone https://github.com/yourname/mcp-uart.git
 cd mcp-uart
 npm install
 npm run build
+npm run build:rust
 ```
 
 ## Setup

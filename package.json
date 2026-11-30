@@ -32,7 +32,7 @@
     "test:takeover": "node test/hub-takeover-test.mjs",
     "test:orchestrator-rust": "node test/orchestrator-rust-test.mjs",
     "build:rust": "cargo build --release --manifest-path rust/Cargo.toml",
-    "prebuild:rust": "node scripts/ensure-uartd.mjs > /dev/null",
+    "prebuild:rust": "node scripts/ensure-uartd.mjs",
     "test:ui": "node test/ui-quick-test.mjs",
     "test:parity": "node test/action-parity-test.mjs"
   },
