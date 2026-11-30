@@ -324,7 +324,7 @@ window.__ModuleLoader__.load({
         refs.protocol.append(el('option', { value: protocol, text: protocol }))
       }
 
-      refs.connect = el('button', { class: 'uart-button is-primary is-block', type: 'button', text: t('connect'), onclick: connect })
+      refs.connect = el('button', { class: 'uart-button is-primary is-block', type: 'button', 'data-action': 'connect', text: t('connect'), onclick: connect })
       refs.stop = el('button', { class: 'uart-button is-block', type: 'button', text: t('stopMonitor'), onclick: stopMonitoring, style: { display: 'none' } })
       refs.close = el('button', { class: 'uart-button is-danger is-block', type: 'button', text: t('closePort'), style: { display: 'none' }, onclick: closePort })
 

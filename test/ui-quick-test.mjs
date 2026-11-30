@@ -32,6 +32,9 @@ const hub = spawn(process.execPath, ['test/helpers/ui-stub-hub.mjs', String(HUB_
 const chromePort = 9700 + Math.floor(Math.random() * 40)
 const profile = mkdtempSync(join(tmpdir(), 'ui-quick-'))
 const chrome = spawn(CHROME, ['--headless=new', '--disable-gpu', '--no-first-run',
+  // Force English: CI runners are en-US, and the panel localises itself, so the
+  // test must not depend on the developer machine's locale.
+  '--lang=en-US',
   `--remote-debugging-port=${chromePort}`, '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' })
 
 try {
@@ -106,8 +109,8 @@ try {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
       setter.call(input, 'COM1')
       input.dispatchEvent(new Event('input', { bubbles: true }))
-      const connect = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === '连接' && !b.disabled)
-      if (connect) connect.click()
+      const connect = document.querySelector('[data-action="connect"]')
+      if (connect && !connect.disabled) connect.click()
       return true
     })()`)
     await sleep(2500)
