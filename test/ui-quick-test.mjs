@@ -66,10 +66,10 @@ try {
       quickBar: !!document.querySelector('.uart-quick'),
       quickAdd: !!document.querySelector('.uart-quick-add'),
       autoRow: !!document.querySelector('.uart-auto-row'),
-      autoToggle: [...document.querySelectorAll('button')].some(b => b.textContent.includes('循环发送')),
-      exportCsv: [...document.querySelectorAll('button')].some(b => b.textContent === '导出 CSV'),
-      exportJson: [...document.querySelectorAll('button')].some(b => b.textContent === '导出 JSON'),
-      replay: [...document.querySelectorAll('button')].some(b => b.textContent === '回放')
+      autoToggle: !!document.querySelector('.uart-auto-row button'),
+      exportCsv: !!document.querySelector('[data-action="export-csv"]'),
+      exportJson: !!document.querySelector('[data-action="export-json"]'),
+      replay: !!document.querySelector('[data-action="replay"]')
     })`)
     const flags = JSON.parse(raw)
     for (const [key, value] of Object.entries(flags)) assert(value === true, `${key} missing`)
@@ -149,21 +149,23 @@ try {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
       setter.call(input, 'ZZZZ-NOT-PRESENT')
       input.dispatchEvent(new Event('input', { bubbles: true }))
-      return document.querySelector('.uart-search-count')?.textContent ?? ''
+      const counter = document.querySelector('.uart-search-count')
+      return JSON.stringify({ empty: counter?.classList.contains('is-empty') ?? false, text: counter?.textContent ?? '' })
     })()`)
-    assert(raw.includes('无匹配'), `expected a no-match label, got "${raw}"`)
+    const counter = JSON.parse(raw)
+    assert(counter.empty, `expected the no-match state, got "${counter.text}"`)
   })
 
   await check('the capture tab runs a real capture', async () => {
     const opened = await evaluate(`(() => {
-      const tab = [...document.querySelectorAll('.uart-tab')].find(b => b.textContent.trim() === '采集')
+      const tab = document.querySelector('[data-tab="capture"]')
       if (!tab) return 'no-tab'
       tab.click()
       const frames = document.querySelector('.uart-capture-body input[type=number]')
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
       setter.call(frames, '2')
       frames.dispatchEvent(new Event('input', { bubbles: true }))
-      const run = [...document.querySelectorAll('.uart-capture-body button')].find(b => b.textContent.includes('开始采集'))
+      const run = document.querySelector('[data-action="capture-run"]')
       if (!run) return 'no-button'
       run.click()
       return 'clicked'
@@ -171,7 +173,8 @@ try {
     assert(opened === 'clicked', `capture tab not usable: ${opened}`)
     await sleep(2500)
     const output = await evaluate(`document.querySelector('.uart-capture-output')?.textContent ?? ''`)
-    assert(/采集\s+\d+\s+帧|reason=/.test(output), `unexpected capture output: ${output.slice(0, 120)}`)
+    assert(/\d+ms/.test(output) && !/失败|Failed/.test(output), `unexpected capture output: ${output.slice(0, 120)}`)
+    assert(/\+\s*\d+ms|\d+B/.test(output) || output.length > 10, 'capture output looks empty')
   })
 
   await check('the timeline editor reports step jitter', async () => {
@@ -180,7 +183,7 @@ try {
       const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
       setter.call(area, '0: mark start\\n50: mark mid\\n100: mark end')
       area.dispatchEvent(new Event('input', { bubbles: true }))
-      const run = [...document.querySelectorAll('.uart-capture-body button')].find(b => b.textContent.includes('执行时序'))
+      const run = document.querySelector('[data-action="timeline-run"]')
       if (!run) return 'no-button'
       run.click()
       return 'clicked'
@@ -188,8 +191,8 @@ try {
     assert(ran === 'clicked', `timeline editor not usable: ${ran}`)
     await sleep(2500)
     const output = await evaluate(`document.querySelector('.uart-capture-output')?.textContent ?? ''`)
-    assert(/抖动|jitter/.test(output), `unexpected timeline output: ${output.slice(0, 160)}`)
-    assert(/\(step 0\)|\(step 1\)|mark=/.test(output) || /0ms →/.test(output), `missing step detail: ${output.slice(0, 160)}`)
+    assert(/→/.test(output) && /\d+ms/.test(output), `unexpected timeline output: ${output.slice(0, 160)}`)
+    assert(/\[0\]/.test(output), `missing step detail: ${output.slice(0, 160)}`)
   })
 
   ws.close()

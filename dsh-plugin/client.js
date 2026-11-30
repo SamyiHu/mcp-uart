@@ -243,10 +243,10 @@ window.__ModuleLoader__.load({
       refs.session = el('span', { class: 'uart-chip', style: { display: 'none' } })
 
       // tabs -------------------------------------------------------------------
-      refs.tabMonitor = el('button', { class: 'uart-tab is-active', type: 'button', text: t('tabMonitor'), onclick: () => setTab('monitor') })
-      refs.tabOrchestrator = el('button', { class: 'uart-tab', type: 'button', text: t('tabOrchestrator'), onclick: () => setTab('orchestrator') })
-      refs.tabHistory = el('button', { class: 'uart-tab', type: 'button', text: t('tabHistory'), onclick: () => setTab('history') })
-      refs.tabCapture = el('button', { class: 'uart-tab', type: 'button', text: t('tabCapture'), onclick: () => setTab('capture') })
+      refs.tabMonitor = el('button', { class: 'uart-tab is-active', 'data-tab': 'monitor', type: 'button', text: t('tabMonitor'), onclick: () => setTab('monitor') })
+      refs.tabOrchestrator = el('button', { class: 'uart-tab', 'data-tab': 'orchestrator', type: 'button', text: t('tabOrchestrator'), onclick: () => setTab('orchestrator') })
+      refs.tabHistory = el('button', { class: 'uart-tab', 'data-tab': 'history', type: 'button', text: t('tabHistory'), onclick: () => setTab('history') })
+      refs.tabCapture = el('button', { class: 'uart-tab', 'data-tab': 'capture', type: 'button', text: t('tabCapture'), onclick: () => setTab('capture') })
       refs.tabs = el('div', { class: 'uart-tabs' }, refs.tabMonitor, refs.tabOrchestrator, refs.tabHistory, refs.tabCapture)
 
       const header = el(
@@ -466,6 +466,7 @@ window.__ModuleLoader__.load({
         class: 'uart-button',
         type: 'button',
         text: t('exportCsv'),
+        'data-action': 'export-csv',
         title: t('exportHint'),
         onclick: () => exportFrames('csv'),
       })
@@ -473,6 +474,7 @@ window.__ModuleLoader__.load({
         class: 'uart-button',
         type: 'button',
         text: t('exportJson'),
+        'data-action': 'export-json',
         title: t('exportHint'),
         onclick: () => exportFrames('json'),
       })
@@ -480,6 +482,7 @@ window.__ModuleLoader__.load({
         class: 'uart-button',
         type: 'button',
         text: t('replay'),
+        'data-action': 'replay',
         title: t('replayHint'),
         onclick: () => pickReplayFile(),
       })
@@ -833,13 +836,13 @@ window.__ModuleLoader__.load({
       refs.capUntil = el('input', { class: 'uart-input', placeholder: 'FF0D0A', style: { width: '110px' } })
       refs.capTimeout = el('input', { class: 'uart-input', type: 'number', min: '50', value: '3000', style: { width: '84px' } })
       refs.capSilence = el('input', { class: 'uart-input', type: 'number', min: '0', placeholder: '—', style: { width: '84px' } })
-      refs.capRun = el('button', { class: 'uart-button is-primary', type: 'button', text: t('capRun'), onclick: () => runCapture() })
+      refs.capRun = el('button', { class: 'uart-button is-primary', type: 'button', 'data-action': 'capture-run', text: t('capRun'), onclick: () => runCapture() })
       refs.capTimeline = el('textarea', {
         class: 'uart-textarea',
         style: { minHeight: '96px' },
         placeholder: t('capTimelinePlaceholder'),
       })
-      refs.capTimelineRun = el('button', { class: 'uart-button', type: 'button', text: t('capTimelineRun'), onclick: () => runTimeline() })
+      refs.capTimelineRun = el('button', { class: 'uart-button', type: 'button', 'data-action': 'timeline-run', text: t('capTimelineRun'), onclick: () => runTimeline() })
       refs.capOutput = el('pre', { class: 'uart-capture-output', text: '' })
 
       const captureBody = el(

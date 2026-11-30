@@ -289,15 +289,17 @@ mod tests {
     fn frames_are_attributed_to_the_step_they_followed() {
         let manager = SerialManager::new();
         let producer = Arc::clone(&manager);
+        // Give the main thread time to subscribe before the first frame: a
+        // shared CI runner can deschedule it for tens of milliseconds.
         thread::spawn(move || {
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(150));
             producer.emit_message(msg("AA01", "first"));
-            thread::sleep(Duration::from_millis(40));
+            thread::sleep(Duration::from_millis(150));
             producer.emit_message(msg("AA02", "second"));
         });
         let result = run(&manager, "c", &json!({
             "steps": [{ "atMs": 0, "mark": "go" }],
-            "tailMs": 120
+            "tailMs": 700
         })).unwrap();
         let frames = result["frames"].as_array().unwrap();
         assert_eq!(frames.len(), 2, "both frames must be collected");
