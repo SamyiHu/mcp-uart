@@ -89,10 +89,23 @@ node test/fake-hub-server.mjs 8795 %TEMP%/mcp-uart-fake/hub.json       # synthet
 npm install -g mcp-uart
 ```
 
-The package ships a prebuilt native daemon for Windows x64. On other platforms
-`scripts/ensure-uartd.mjs` builds it once with cargo (needs a Rust toolchain);
-CI publishes `linux-x64` and `darwin-arm64` binaries as artifacts, so a release
-can vendor them under `bin/<platform>-<arch>/`.
+The native daemon ships as one small package per platform
+(`mcp-uart-uartd-<os>-<arch>`), declared as `optionalDependencies`; npm installs
+only the one matching your machine, so there is nothing to compile:
+
+| Platform | Package |
+|---|---|
+| Windows x64 | `mcp-uart-uartd-win32-x64` |
+| Linux x64 (static/musl) | `mcp-uart-uartd-linux-x64` |
+| Linux arm64 | `mcp-uart-uartd-linux-arm64` |
+| macOS Intel | `mcp-uart-uartd-darwin-x64` |
+| macOS Apple silicon | `mcp-uart-uartd-darwin-arm64` |
+
+If no platform package is installed, `scripts/ensure-uartd.mjs` looks for
+`bin/<os>-<arch>/uartd` in the repo, then falls back to building with cargo.
+
+Linux users need serial-port permission: `sudo usermod -aG dialout $USER`
+(log out and back in).
 
 ### From source
 
@@ -102,6 +115,15 @@ cd mcp-uart
 npm install
 npm run build
 npm run build:rust
+```
+
+Building the release binaries and the publish staging tree:
+
+```bash
+npm run pack:platform     # packages/<os>-<arch>/ for this machine
+npm run prepare:publish   # dist-publish/ with optionalDependencies injected
+npm publish dist-publish
+npm publish packages/win32-x64   # one per platform package
 ```
 
 ## Setup

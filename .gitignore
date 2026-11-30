@@ -7,3 +7,5 @@ Thumbs.db
 .mcp.json
 rust/target/
 rust/.target/
+packages/
+dist-publish/
