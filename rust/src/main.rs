@@ -18,6 +18,7 @@ mod mcp;
 mod mcp_extra;
 mod model;
 mod serial;
+mod timeline;
 mod util;
 
 use clap::{Parser, Subcommand};

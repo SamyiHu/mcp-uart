@@ -116,7 +116,7 @@ fn serial_parameters() -> Value {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["list_ports","open","close","write","read","capture","extract","wait","wait_frame","start_monitor","stop_monitor","status","reconfigure","list_encodings","list_protocols","set_signals","configure"],
+                "enum": ["list_ports","open","close","write","read","capture","timeline","extract","wait","wait_frame","start_monitor","stop_monitor","status","reconfigure","list_encodings","list_protocols","set_signals","configure"],
                 "description": "Operation to run."
             },
             "path": { "type": "string", "description": "Serial port, e.g. COM6 or /dev/ttyUSB0." },
@@ -136,6 +136,8 @@ fn serial_parameters() -> Value {
             "stop": { "type": "object", "description": "capture: bytes/frames/untilHex/untilText conditions (first match wins)." },
             "startHex": { "type": "string", "description": "capture: drop frames before this HEX marker." },
             "includeTx": { "type": "boolean", "description": "capture: include TX frames (default false)." },
+            "steps": { "type": "array", "items": { "type": "object" }, "description": "timeline: [{atMs, send|signals|mark|wait}] executed on one clock." },
+            "tailMs": { "type": "integer", "description": "timeline: keep collecting this long after the last step." },
             "path_spec": { "type": "string", "description": "extract: field path, e.g. last.raw / rxHex / messages[-1].data." },
             "logPath": { "type": "string", "description": "start_monitor: output log path." },
             "matchHex": { "type": "string", "description": "wait/wait_frame: keep frames whose raw hex contains this." },
@@ -301,6 +303,17 @@ fn call_serial(manager: &Arc<SerialManager>, monitors: &Monitors, args: &Value) 
             let result = crate::capture::capture(manager, &id, &params)?;
             Ok(format_capture(&result))
         }
+        "timeline" => {
+            let id = match args.get("connectionId").and_then(|v| v.as_str()) {
+                Some(s) => s.to_string(), None => active_id(manager)?,
+            };
+            let mut params = json!({});
+            for key in ["steps", "timeoutMs", "tailMs", "includeTx"] {
+                if let Some(v) = args.get(key) { params[key] = v.clone(); }
+            }
+            let result = crate::timeline::run(manager, &id, &params)?;
+            Ok(format_timeline(&result))
+        }
         "extract" => {
             let id = args.get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string())
                 .unwrap_or_else(|| active_id(manager).unwrap_or_default());
@@ -447,6 +460,42 @@ fn frame_line(message: &crate::model::SerialMessage) -> String {
     let dir = match message.direction { crate::model::Direction::Tx => "TX", crate::model::Direction::Rx => "RX" };
     let body = match message.direction { crate::model::Direction::Tx => &message.raw, crate::model::Direction::Rx => &message.data };
     format!("{time} {dir}  {body}")
+}
+
+fn format_timeline(result: &Value) -> String {
+    let elapsed = result.get("elapsedMs").and_then(|v| v.as_u64()).unwrap_or(0);
+    let summary = result.get("summary").cloned().unwrap_or(json!({}));
+    let steps = result.get("steps").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let frames = result.get("frames").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+
+    let mut lines = vec![format!(
+        "timeline ok: {} steps, {} frames, {}ms, jitter max {}ms / avg {}ms",
+        summary.get("stepCount").and_then(|v| v.as_u64()).unwrap_or(0),
+        summary.get("frameCount").and_then(|v| v.as_u64()).unwrap_or(0),
+        elapsed,
+        summary.get("jitterMaxMs").and_then(|v| v.as_u64()).unwrap_or(0),
+        summary.get("jitterAvgMs").and_then(|v| v.as_u64()).unwrap_or(0),
+    )];
+    for s in &steps {
+        let i = s.get("i").and_then(|v| v.as_u64()).unwrap_or(0);
+        let action = s.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let planned = s.get("plannedMs").and_then(|v| v.as_u64()).unwrap_or(0);
+        let actual = s.get("actualMs").and_then(|v| v.as_u64()).unwrap_or(0);
+        let jitter = s.get("jitterMs").and_then(|v| v.as_u64()).unwrap_or(0);
+        let mut line = format!("  [{i}] {action} planned {planned}ms → actual {actual}ms (+{jitter})");
+        if let Some(mark) = s.get("mark").and_then(|v| v.as_str()) { line.push_str(&format!(" mark={mark}")); }
+        if let Some(err) = s.get("error").and_then(|v| v.as_str()) { line.push_str(&format!(" ERROR {err}")); }
+        lines.push(line);
+    }
+    for f in &frames {
+        let t = f.get("tMs").and_then(|v| v.as_u64()).unwrap_or(0);
+        let step = f.get("afterStep").and_then(|v| v.as_u64()).unwrap_or(0);
+        let dir = f.get("direction").and_then(|v| v.as_str()).unwrap_or("");
+        let raw = f.get("raw").and_then(|v| v.as_str()).unwrap_or("");
+        let data = f.get("data").and_then(|v| v.as_str()).unwrap_or("");
+        lines.push(format!("  +{t:>5}ms (step {step}) {dir:<2} {raw:<24} {data}"));
+    }
+    lines.join("\n")
 }
 
 fn format_capture(result: &Value) -> String {
