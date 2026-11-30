@@ -437,6 +437,7 @@ impl Conn {
 mod tests {
     use super::*;
     use crate::model::Direction;
+    use serde_json::json;
 
     fn frame(raw: &str) -> SerialMessage {
         let bytes = crate::encoding::parse_hex(raw);
@@ -469,5 +470,42 @@ mod tests {
         let first = messages[0].data.clone();
         redecode_messages(&mut messages, "gbk");
         assert_eq!(messages[0].data, first);
+    }
+
+    /// Exercise the REAL reconfigure() path (not just the helper) with a
+    /// connection that has no physical port. This is exactly what
+    /// `POST /api/config {encoding:"gbk"}` calls after a GBK device is open.
+    #[test]
+    fn reconfigure_encoding_redecodes_buffered_frames() {
+        let manager = SerialManager::new();
+        let id = "c-gbk".to_string();
+        let mut config = SerialConfig::default();
+        config.encoding = "utf8".into();
+        let conn = Conn {
+            config,
+            port: None,
+            opened_at: "2026-01-01T00:00:00.000Z".into(),
+            status: "open".into(),
+            message_count: 1,
+            last_activity: None,
+            messages: VecDeque::from(vec![frame("B2E2")]),
+            stop: Arc::new(AtomicBool::new(false)),
+            reader: None,
+        };
+        manager.inner.lock().unwrap().insert(id.clone(), conn);
+
+        // Frame was buffered while encoding=utf8 -> replacement char.
+        assert!(manager.messages(&id, None)[0].data.contains('\u{fffd}'));
+
+        // The actual reconfigure() used by /api/config.
+        manager.reconfigure(&id, &json!({"encoding": "gbk"})).unwrap();
+
+        let messages = manager.messages(&id, None);
+        assert_eq!(messages[0].data, "测", "reconfigure must re-decode the buffered frame");
+        assert_eq!(messages[0].raw, "B2E2", "raw bytes unchanged");
+        // New frames now decode with the shared current encoding too.
+        manager.record(&id, &crate::encoding::parse_hex("B2E2"), 1000);
+        let after = manager.messages(&id, None);
+        assert_eq!(after.last().unwrap().data, "测", "new frames use current encoding");
     }
 }
