@@ -23,6 +23,7 @@ use crate::util::{json_error, now_iso};
 pub struct HubState {
     pub manager: Arc<SerialManager>,
     pub orchestrator: Arc<OrchestratorManager>,
+    pub monitors: Arc<crate::monitor::MonitorRegistry>,
     pub active: Mutex<Option<String>>,
     pub owns_port: Mutex<bool>,
     pub frames: Mutex<VecDeque<Value>>,
@@ -40,6 +41,7 @@ impl HubState {
         let state = Arc::new(Self {
             manager: manager.clone(),
             orchestrator,
+            monitors: crate::monitor::MonitorRegistry::new(),
             active: Mutex::new(None),
             owns_port: Mutex::new(false),
             frames: Mutex::new(VecDeque::new()),
@@ -463,6 +465,59 @@ fn handle(state: Arc<HubState>, mut request: tiny_http::Request) -> std::io::Res
             match crate::timeline::run(&state.manager, &id, &body) {
                 Ok(result) => respond_json(request, 200, result),
                 Err(err) => respond_json(request, 400, json_error(err)),
+            }
+        }
+        (Method::Post, "/api/monitor/start") => {
+            let body: Value = match read_json(&mut request) {
+                Ok(v) => v,
+                Err(err) => return respond_json(request, 400, json_error(err)),
+            };
+            let active = state.active.lock().unwrap().clone();
+            let Some(id) = active else {
+                return respond_json(request, 409, json_error("Not connected"));
+            };
+            let log_path = body.get("logPath").and_then(|v| v.as_str());
+            match state.monitors.start(&state.manager, &id, log_path) {
+                Ok(path) => respond_json(request, 200, json!({ "ok": true, "logPath": path })),
+                Err(err) => respond_json(request, 409, json_error(err)),
+            }
+        }
+        (Method::Post, "/api/monitor/stop") => {
+            let active = state.active.lock().unwrap().clone();
+            let Some(id) = active else {
+                return respond_json(request, 409, json_error("Not connected"));
+            };
+            match state.monitors.stop(&id) {
+                Ok(info) => respond_json(request, 200, json!({ "ok": true, "result": info })),
+                Err(err) => respond_json(request, 400, json_error(err)),
+            }
+        }
+        (Method::Post, "/api/visualize") => {
+            let body: Value = match read_json(&mut request) {
+                Ok(v) => v,
+                Err(err) => return respond_json(request, 400, json_error(err)),
+            };
+            let kind = body.get("kind").and_then(|v| v.as_str()).unwrap_or("timeline");
+            let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("Serial report");
+            let out = body.get("outputPath").and_then(|v| v.as_str()).map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+                    format!("{kind}_{stamp}.html")
+                });
+            let html = if kind == "smoke" {
+                let result = body.get("result").cloned().unwrap_or(json!({}));
+                crate::mcp_extra::render_smoke_html(title, &result)
+            } else {
+                let limit = body.get("limit").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(500);
+                let active = state.active.lock().unwrap().clone();
+                let messages = active.map(|id| state.manager.messages(&id, Some(limit))).unwrap_or_default();
+                let meta = format!("{} frames", messages.len());
+                crate::mcp_extra::render_timeline_html(title, &meta, &messages)
+            };
+            match crate::mcp_extra::write_report(&out, &html) {
+                Ok(path) => respond_json(request, 200, json!({ "ok": true, "htmlPath": path })),
+                Err(err) => respond_json(request, 500, json_error(err)),
             }
         }
         (Method::Post, "/api/capture") => {

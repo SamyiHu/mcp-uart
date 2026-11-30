@@ -20,14 +20,7 @@ use crate::orchestrator::{OrchestratorEvent, OrchestratorManager};
 use crate::model::SerialConfig;
 use crate::serial::SerialManager;
 
-/// A running file-log monitor, keyed by connection id.
-struct MonitorEntry {
-    log_path: String,
-    started: Instant,
-    count: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
-}
-type Monitors = Arc<Mutex<HashMap<String, MonitorEntry>>>;
+use crate::monitor::MonitorRegistry;
 
 pub fn serve(manager: Arc<SerialManager>) -> std::io::Result<()> {
     // MCP stdio has its own serial stack (and its own Orchestrator sessions) — it is a
@@ -39,7 +32,7 @@ pub fn serve(manager: Arc<SerialManager>) -> std::io::Result<()> {
         .join("orchestrator")
         .join("profiles");
     let orchestrator = OrchestratorManager::new(manager.clone(), &profiles_dir);
-    let monitors: Monitors = Arc::new(Mutex::new(HashMap::new()));
+    let monitors = MonitorRegistry::new();
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
 
@@ -216,7 +209,7 @@ fn tool_schemas() -> Vec<Value> {
     ]
 }
 
-fn call_tool(manager: &Arc<SerialManager>, orchestrator: &Arc<OrchestratorManager>, monitors: &Monitors, name: &str, args: &Value) -> Result<String, String> {
+fn call_tool(manager: &Arc<SerialManager>, orchestrator: &Arc<OrchestratorManager>, monitors: &Arc<MonitorRegistry>, name: &str, args: &Value) -> Result<String, String> {
     match name {
         "uart_serial" => call_serial(manager, monitors, args),
         "uart_orchestrator" => call_orchestrator(orchestrator, args),
@@ -242,7 +235,7 @@ fn active_id(manager: &Arc<SerialManager>) -> Result<String, String> {
         .ok_or_else(|| "Not connected".into())
 }
 
-fn call_serial(manager: &Arc<SerialManager>, monitors: &Monitors, args: &Value) -> Result<String, String> {
+fn call_serial(manager: &Arc<SerialManager>, monitors: &Arc<MonitorRegistry>, args: &Value) -> Result<String, String> {
     let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
     match action {
         "list_ports" => {
@@ -353,58 +346,20 @@ fn call_serial(manager: &Arc<SerialManager>, monitors: &Monitors, args: &Value) 
             let id = match args.get("connectionId").and_then(|v| v.as_str()) {
                 Some(s) => s.to_string(), None => active_id(manager)?,
             };
-            let mut guards = monitors.lock().unwrap();
-            if guards.contains_key(&id) { return Err("Monitor already running; stop it first".into()); }
-            let log_path = args.get("logPath").and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("serial_{}_{}.log", id, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()));
-            let file = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)
-                .map_err(|e| format!("cannot open log: {e}"))?;
-            let stop = Arc::new(AtomicBool::new(false));
-            let count = Arc::new(AtomicU64::new(0));
-            // Header.
-            {
-                let mut f = &file;
-                let _ = writeln!(f, "=== Serial Monitor Started ===");
-                let _ = writeln!(f, "Connection: {id}");
-                let _ = writeln!(f, "Time: {}", crate::util::now_iso());
-            }
-            let sub = manager.subscribe();
-            let sid = id.clone();
-            let sstop = Arc::clone(&stop);
-            let scount = Arc::clone(&count);
-            std::thread::spawn(move || {
-                let mut file = file;
-                let rx = sub.0;
-                while !sstop.load(Ordering::Relaxed) {
-                    match rx.recv_timeout(std::time::Duration::from_millis(200)) {
-                        Ok((wire_id, msg)) if wire_id == sid => {
-                            let dir = match msg.direction { crate::model::Direction::Rx => "RX", crate::model::Direction::Tx => "TX" };
-                            let _ = writeln!(file, "{} {} {} {}", msg.timestamp, dir, msg.raw, msg.data);
-                            let _ = file.flush();
-                            scount.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Ok(_) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-                let _ = writeln!(file, "=== Monitor Stopped ===");
-            });
-            guards.insert(id.clone(), MonitorEntry {
-                log_path: log_path.clone(), started: Instant::now(), count, stop,
-            });
-            Ok(format!("Monitor log: {log_path}\nStop with action=stop_monitor."))
+            let path = monitors.start(manager, &id, args.get("logPath").and_then(|v| v.as_str()))?;
+            Ok(format!("Monitor log: {path}\nStop with action=stop_monitor."))
         }
         "stop_monitor" => {
             let id = match args.get("connectionId").and_then(|v| v.as_str()) {
                 Some(s) => s.to_string(), None => active_id(manager)?,
             };
-            let mut guards = monitors.lock().unwrap();
-            let entry = guards.remove(&id).ok_or("No monitor running for this connection")?;
-            entry.stop.store(true, Ordering::Relaxed);
-            Ok(format!("Monitor stopped: {} ({} messages, {}ms)",
-                entry.log_path, entry.count.load(Ordering::Relaxed), entry.started.elapsed().as_millis()))
+            let info = monitors.stop(&id)?;
+            Ok(format!(
+                "Monitor stopped: {} ({} messages, {}ms)",
+                info["logPath"].as_str().unwrap_or(""),
+                info["messageCount"].as_u64().unwrap_or(0),
+                info["durationMs"].as_u64().unwrap_or(0),
+            ))
         }
         "list_encodings" => {
             let encs = crate::mcp_extra::list_encodings();
@@ -514,7 +469,7 @@ fn format_capture(result: &Value) -> String {
     format!("captured {count} frame(s), {bytes}B in {elapsed}ms (reason={reason})\n{lines}")
 }
 
-fn call_view(manager: &Arc<SerialManager>, _monitors: &Monitors, args: &Value) -> Result<String, String> {
+fn call_view(manager: &Arc<SerialManager>, _monitors: &Arc<MonitorRegistry>, args: &Value) -> Result<String, String> {
     let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
     match action {
         "ports" => {

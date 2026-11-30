@@ -45,12 +45,97 @@ function text(value) {
   return { text: value }
 }
 
+/** Capability tables — kept identical to the daemon's list_* actions. */
+const ENCODINGS = [
+  { name: 'utf8', description: 'UTF-8 (default, universal Unicode)' },
+  { name: 'ascii', description: '7-bit ASCII' },
+  { name: 'latin1', description: 'ISO-8859-1 / Latin-1 (Western European)' },
+  { name: 'gbk', description: 'GBK (Simplified Chinese, Windows)' },
+  { name: 'gb2312', description: 'GB2312 (Simplified Chinese, basic)' },
+  { name: 'gb18030', description: 'GB18030 (Simplified Chinese, full)' },
+  { name: 'big5', description: 'Big5 (Traditional Chinese)' },
+  { name: 'shift_jis', description: 'Shift_JIS (Japanese)' },
+  { name: 'euc-kr', description: 'EUC-KR (Korean)' },
+  { name: 'hex', description: "Hexadecimal string (e.g. '48656C6C6F')" },
+  { name: 'base64', description: 'Base64 encoded' },
+  { name: 'binary', description: 'Binary / raw hex (same as hex)' },
+]
+
+const PROTOCOLS = [
+  { name: 'raw', description: 'No parsing — raw byte stream, data delivered as-is' },
+  { name: 'line', description: 'Line-based — splits on \\r\\n (newline-delimited)' },
+  { name: 'delimiter', description: 'Custom delimiter — splits on configurable hex byte sequence' },
+  { name: 'modbus-rtu', description: 'Modbus RTU — detects frame boundaries by inter-frame silence gap' },
+  { name: 'hex-frame', description: 'Hex frame — extracts data between configurable start/end hex markers' },
+  { name: 'slip', description: 'SLIP (RFC 1055) — de-frames SLIP-encoded packets (END=0xC0, ESC=0xDB)' },
+]
+
+function formatCapture(data) {
+  const frames = Array.isArray(data?.frames) ? data.frames : []
+  const head = `captured ${data?.frameCount ?? frames.length} frame(s), ${data?.totalBytes ?? 0}B `
+    + `in ${data?.elapsedMs ?? 0}ms (reason=${data?.reason ?? '?'})`
+  const lines = frames.map((frame) => `  +${String(frame.tMs ?? 0).padStart(5)}ms  `
+    + `${String(frame.direction ?? '').toUpperCase().padEnd(2)}  `
+    + `${String(frame.raw ?? '').padEnd(24)}  ${frame.data ?? ''}`)
+  return [head, ...lines].join('\n')
+}
+
+function formatTimeline(data) {
+  const summary = data?.summary ?? {}
+  const lines = [`timeline ok: ${summary.stepCount ?? 0} steps, ${summary.frameCount ?? 0} frames, `
+    + `${data?.elapsedMs ?? 0}ms, jitter max ${summary.jitterMaxMs ?? 0}ms / avg ${summary.jitterAvgMs ?? 0}ms`]
+  for (const step of Array.isArray(data?.steps) ? data.steps : []) {
+    let line = `  [${step.i}] ${step.action} planned ${step.plannedMs}ms → actual ${step.actualMs}ms (+${step.jitterMs})`
+    if (step.mark) line += ` mark=${step.mark}`
+    if (step.error) line += ` ERROR ${step.error}`
+    lines.push(line)
+  }
+  for (const frame of Array.isArray(data?.frames) ? data.frames : []) {
+    lines.push(`  +${String(frame.tMs ?? 0).padStart(5)}ms (step ${frame.afterStep}) `
+      + `${String(frame.direction ?? '').toUpperCase().padEnd(2)}  ${String(frame.raw ?? '').padEnd(24)}  ${frame.data ?? ''}`)
+  }
+  return lines.join('\n')
+}
+
+/** Minimal path extractor mirroring the daemon's `extract` action. */
+function extractPath(frames, path) {
+  const rx = frames.filter((frame) => frame.direction === 'rx')
+  const tx = frames.filter((frame) => frame.direction === 'tx')
+  const field = (frame, key) => {
+    if (!frame) throw new Error('no frames')
+    if (key === 'raw' || key === 'data' || key === 'length' || key === 'timestamp' || key === 'direction') {
+      return frame[key]
+    }
+    throw new Error(`unknown field: ${key}`)
+  }
+  const messagesMatch = path.match(/^messages\[(-?\d+)\]\.(\w+)$/)
+  if (messagesMatch) {
+    const index = Number(messagesMatch[1])
+    const resolved = index < 0 ? frames.length + index : index
+    return field(frames[resolved], messagesMatch[2])
+  }
+  const lastMatch = path.match(/^last\.(\w+)$/)
+  if (lastMatch) return field(frames[frames.length - 1], lastMatch[1])
+  const firstMatch = path.match(/^first\.(\w+)$/)
+  if (firstMatch) return field(frames[0], firstMatch[1])
+  switch (path) {
+    case 'rx.count': return rx.length
+    case 'tx.count': return tx.length
+    case 'count': return frames.length
+    case 'rxHex': return rx.map((frame) => frame.raw).join('')
+    case 'rxText': return rx.map((frame) => frame.data).join('')
+    case 'hex': return frames.map((frame) => frame.raw).join('')
+    case 'totalBytes': return frames.reduce((sum, frame) => sum + (frame.length ?? 0), 0)
+    default: throw new Error(`unknown path: ${path}`)
+  }
+}
+
 const serialParameters = {
   type: 'object',
   properties: {
     action: {
       type: 'string',
-      enum: ['list_ports', 'open', 'close', 'write', 'read', 'status', 'set_signals', 'configure'],
+      enum: ['list_ports', 'open', 'close', 'write', 'read', 'capture', 'timeline', 'wait', 'wait_frame', 'extract', 'start_monitor', 'stop_monitor', 'status', 'reconfigure', 'configure', 'list_encodings', 'list_protocols', 'set_signals'],
       description:
         'list_ports: serial ports on this machine. open: connect (path + baudRate). close: disconnect. '
         + 'write: send data (accepts \\n, \\r\\n or HEX with encoding "hex"). read: recent frames. '
@@ -67,6 +152,17 @@ const serialParameters = {
     dtr: { type: 'boolean', description: 'DTR level (action=set_signals).' },
     rts: { type: 'boolean', description: 'RTS level (action=set_signals).' },
     break: { type: 'boolean', description: 'Pulse BREAK (action=set_signals).' },
+    timeoutMs: { type: 'integer', description: 'capture/timeline: hard upper bound in ms (capture default 3000).' },
+    silenceMs: { type: 'integer', description: 'capture/wait: stop after this much RX silence.' },
+    send: { type: 'object', description: 'capture: trigger written at t0, e.g. {"data":"READ?\\r\\n"} or {"hex":"AA55"}.' },
+    filter: { type: 'object', description: 'capture: {direction, matchHex, matchText, minLength, maxLength}.' },
+    stop: { type: 'object', description: 'capture: {bytes, frames, untilHex, untilText} — first match wins.' },
+    startHex: { type: 'string', description: 'capture: drop frames before this HEX marker.' },
+    includeTx: { type: 'boolean', description: 'capture/timeline: include TX frames in the result.' },
+    steps: { type: 'array', items: { type: 'object' }, description: 'timeline: [{atMs, send|signals|mark|wait}] run on one clock.' },
+    tailMs: { type: 'integer', description: 'timeline: keep collecting this long after the last step.' },
+    pathSpec: { type: 'string', description: 'extract: last.raw | messages[-1].data | rxHex | rxText | totalBytes | count.' },
+    logPath: { type: 'string', description: 'start_monitor: log file path (generated when omitted).' },
   },
   required: ['action'],
   additionalProperties: false,
@@ -77,17 +173,20 @@ const orchestratorParameters = {
   properties: {
     action: {
       type: 'string',
-      enum: ['list', 'connect', 'disconnect', 'run', 'smoke', 'status'],
+      enum: ['list', 'connect', 'disconnect', 'run', 'sequence', 'smoke', 'status'],
       description:
         'list: available Orchestrator profiles and their commands. connect: open a profile (profile + optional path/baudRate). '
-        + 'disconnect: end the Orchestrator session. run: execute one command by name. smoke: run the profile smoke sequence. '
-        + 'status: Orchestrator session state.',
+        + 'disconnect: end the Orchestrator session. run: execute one command by name. '
+        + 'sequence: run a free-form action list with budget and poll/repeat. '
+        + 'smoke: run the profile smoke sequence. status: Orchestrator session state.',
     },
     profile: { type: 'string', description: 'Profile name, e.g. frame-demo (action=connect).' },
     path: { type: 'string', description: 'Serial port override (action=connect).' },
     baudRate: { type: 'integer', description: 'Baud rate override (action=connect).' },
     name: { type: 'string', description: 'Command name (action=run).' },
     includeLowPower: { type: 'boolean', description: 'Include low-power steps in smoke (action=smoke).' },
+    steps: { type: 'array', items: { type: 'object' }, description: 'Action list (action=sequence).' },
+    options: { type: 'object', description: 'totalBudgetMs / abortOnError / captureFrames (action=sequence).' },
   },
   required: ['action'],
   additionalProperties: false,
@@ -98,15 +197,19 @@ const viewParameters = {
   properties: {
     action: {
       type: 'string',
-      enum: ['panel', 'frames', 'history', 'ports'],
+      enum: ['panel', 'frames', 'history', 'ports', 'visualize', 'visualize_smoke'],
       description:
         'panel: Hub/panel status (URL, active connection). frames: buffered frames of the live session. '
-        + 'history: archived frames across reconnects, with text/hex search. ports: ports with USB ids.',
+        + 'history: archived frames across reconnects, with text/hex search. ports: ports with USB ids. '
+        + 'visualize: write an HTML timeline. visualize_smoke: write an HTML smoke report from a prior result.',
     },
     limit: { type: 'integer', description: 'Max rows to return (action=frames/history), default 50.' },
     offset: { type: 'integer', description: 'Skip rows, newest first (action=history).' },
     text: { type: 'string', description: 'Substring filter on decoded text (action=history).' },
     hex: { type: 'string', description: 'Substring filter on raw HEX (action=history).' },
+    outputPath: { type: 'string', description: 'visualize: output .html path.' },
+    title: { type: 'string', description: 'visualize: report title.' },
+    result: { type: 'object', description: 'visualize_smoke: a smoke result to render.' },
     direction: { type: 'string', enum: ['all', 'rx', 'tx'] },
   },
   required: ['action'],
@@ -204,6 +307,63 @@ export function createAgentTools(hubUrl) {
           await callHub(url, 'api/signals', { method: 'POST', body })
           return text(`signals set: ${JSON.stringify(body)}`)
         }
+        case 'capture': {
+          const body = {}
+          if (args.send) body.send = args.send
+          if (args.filter) body.filter = args.filter
+          if (args.stop) body.stop = args.stop
+          if (args.startHex) body.startHex = args.startHex
+          if (typeof args.includeTx === 'boolean') body.includeTx = args.includeTx
+          if (typeof args.silenceMs === 'number') body.silenceMs = args.silenceMs
+          body.timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : 3000
+          const data = await callHub(url, 'api/capture', { method: 'POST', body, timeoutMs: body.timeoutMs + 5000 })
+          return text(formatCapture(data))
+        }
+        case 'timeline': {
+          if (!Array.isArray(args.steps) || args.steps.length === 0) throw new Error('timeline needs steps[]')
+          const body = { steps: args.steps }
+          if (typeof args.timeoutMs === 'number') body.timeoutMs = args.timeoutMs
+          if (typeof args.tailMs === 'number') body.tailMs = args.tailMs
+          if (typeof args.includeTx === 'boolean') body.includeTx = args.includeTx
+          const budget = typeof args.timeoutMs === 'number' ? args.timeoutMs : 10000
+          const data = await callHub(url, 'api/timeline', { method: 'POST', body, timeoutMs: budget + 5000 })
+          return text(formatTimeline(data))
+        }
+        case 'wait': {
+          const body = { timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : 10000 }
+          if (typeof args.silenceMs === 'number') body.silenceMs = args.silenceMs
+          if (args.filter) body.filter = args.filter
+          const data = await callHub(url, 'api/capture', { method: 'POST', body, timeoutMs: body.timeoutMs + 5000 })
+          return text(formatCapture(data))
+        }
+        case 'wait_frame': {
+          const body = { timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : 5000, stop: { frames: 1 } }
+          if (args.filter) body.filter = args.filter
+          const data = await callHub(url, 'api/capture', { method: 'POST', body, timeoutMs: body.timeoutMs + 5000 })
+          return text(formatCapture(data))
+        }
+        case 'extract': {
+          if (!args.pathSpec) throw new Error('extract needs pathSpec')
+          const data = await callHub(url, 'api/frames?limit=500')
+          const frames = Array.isArray(data.frames) ? data.frames : []
+          return text(`${args.pathSpec} = ${JSON.stringify(extractPath(frames, args.pathSpec))}`)
+        }
+        case 'start_monitor': {
+          const body = {}
+          if (args.logPath) body.logPath = args.logPath
+          const data = await callHub(url, 'api/monitor/start', { method: 'POST', body })
+          return text(`Monitor log: ${data.logPath}\nStop with action=stop_monitor.`)
+        }
+        case 'stop_monitor': {
+          const data = await callHub(url, 'api/monitor/stop', { method: 'POST', body: {} })
+          const info = data.result ?? {}
+          return text(`Monitor stopped: ${info.logPath ?? ''} (${info.messageCount ?? 0} messages, ${info.durationMs ?? 0}ms)`)
+        }
+        case 'list_encodings':
+          return text(ENCODINGS.map((item) => `  ${item.name.padEnd(12)} — ${item.description}`).join('\n'))
+        case 'list_protocols':
+          return text(PROTOCOLS.map((item) => `  ${item.name.padEnd(14)} — ${item.description}`).join('\n'))
+        case 'reconfigure':
         case 'configure': {
           const body = {}
           if (args.encoding) body.encoding = args.encoding
@@ -261,6 +421,20 @@ export function createAgentTools(hubUrl) {
           if (Array.isArray(result.failedChecks) && result.failedChecks.length > 0) lines.push(`failed: ${result.failedChecks.join('; ')}`)
           if (Array.isArray(result.frames) && result.frames.length > 0) lines.push(`rx: ${result.frames.map((f) => f.bytes?.map((b) => b.toString(16).padStart(2, '0')).join(' ')).join(' | ')}`)
           return text(lines.join('\n'))
+        }
+        case 'sequence': {
+          if (!Array.isArray(args.steps) || args.steps.length === 0) throw new Error('steps[] is required for action=sequence')
+          const budget = Number(args.options?.totalBudgetMs ?? 25000)
+          const data = await callHub(url, 'api/orchestrator/sequence', {
+            method: 'POST',
+            body: { actions: args.steps, options: args.options ?? {} },
+            timeoutMs: budget + 5000,
+          })
+          const result = data.result ?? data
+          const steps = Array.isArray(result.steps) ? result.steps : []
+          const head = `ok=${result.ok} stopped=${result.stopped ?? 'null'} elapsed=${result.elapsedMs ?? 0}ms`
+          const lines = steps.map((step) => `[${step.i}] ${step.action} @${step.atMs}ms ${step.verdict ?? ''}${step.note ? ` — ${step.note}` : ''}`)
+          return text([head, ...lines].join('\n'))
         }
         case 'smoke': {
           const data = await callHub(url, 'api/orchestrator/smoke', { method: 'POST', body: { includeLowPower: args.includeLowPower === true }, timeoutMs: 300000 })
@@ -330,6 +504,20 @@ export function createAgentTools(hubUrl) {
           const frames = Array.isArray(data.frames) ? data.frames : []
           const head = `${data.total ?? frames.length} matching rows (newest first)`
           return text(frames.length === 0 ? `${head}\n(nothing matched)` : `${head}\n${frames.map(frameLine).join('\n')}`)
+        }
+        case 'visualize': {
+          const body = { kind: 'timeline', title: args.title ?? 'Serial timeline' }
+          if (typeof args.limit === 'number') body.limit = args.limit
+          if (args.outputPath) body.outputPath = args.outputPath
+          const data = await callHub(url, 'api/visualize', { method: 'POST', body })
+          return text(`Timeline written:\n  ${data.htmlPath}\nOpen in a browser.`)
+        }
+        case 'visualize_smoke': {
+          if (!args.result) throw new Error('visualize_smoke needs result (run smoke first)')
+          const body = { kind: 'smoke', title: args.title ?? 'Orchestrator smoke report', result: args.result }
+          if (args.outputPath) body.outputPath = args.outputPath
+          const data = await callHub(url, 'api/visualize', { method: 'POST', body })
+          return text(`Smoke report written:\n  ${data.htmlPath}\nOpen in a browser.`)
         }
         case 'ports': {
           const data = await callHub(url, 'api/ports')

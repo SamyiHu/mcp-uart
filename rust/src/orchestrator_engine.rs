@@ -8,6 +8,7 @@
 //! on the caller's thread; awaiting frames uses a Condvar with a deadline.
 
 use std::sync::atomic::{AtomicU64, Ordering};use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
@@ -390,10 +391,63 @@ impl OrchestratorSession {
                         if sub.timed_out { timed_out = true; break; }
                     }
                 }
-                // poll / expect-echo / get-result variants inside sequences use
-                // the same primitives; extended poll is handled by the sequence
-                // engine (not yet ported) — report clearly if encountered.
-                "poll" => return Err("orchestrator action 'poll' is not supported in run_command yet".into()),
+                // Poll: repeat the probe on an interval until a match (or the
+                // budget runs out). Frame-hex matching, frame counting and the
+                // optional two-phase handshake mirror the sequence engine.
+                "poll" => {
+                    let send = act.get("send").cloned().unwrap_or(json!({}));
+                    let interval = act.get("intervalMs").and_then(|v| v.as_u64()).unwrap_or(100).max(1);
+                    let timeout = act.get("timeoutMs").and_then(|v| v.as_u64()).unwrap_or(3000);
+                    let match_hex = act.get("matchHex").and_then(|v| v.as_str()).map(|s| {
+                        s.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_uppercase()
+                    });
+                    let want_frames = act.get("framesCount").and_then(|v| v.as_u64());
+                    let two_phase = act.get("twoPhase").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let deadline = Instant::now() + Duration::from_millis(timeout);
+                    let baseline = self.state.0.lock().unwrap().frames.len();
+                    let mut hit = false;
+                    while Instant::now() < deadline {
+                        let sent_hex = if let Some(frame) = send.get("frame") {
+                            let c = num(frame.get("cmd"), 0);
+                            let p1 = num(frame.get("p1"), 0);
+                            let p2 = num(frame.get("p2"), 0);
+                            last_frame = Some((c, p1, p2));
+                            if first_cmd.is_none() { first_cmd = Some(c); }
+                            self.send_frame(c, p1, p2)?
+                        } else if let Some(hex) = send.get("hex").and_then(|v| v.as_str()) {
+                            self.send_raw(hex)?
+                        } else {
+                            return Err("poll.send requires frame or hex".into());
+                        };
+                        sent.push(sent_hex);
+                        if two_phase {
+                            if let Some((c, p1, p2)) = last_frame {
+                                sent.push(self.send_frame(c, p1, p2)?);
+                            }
+                        }
+                        let interval_end = Instant::now() + Duration::from_millis(interval);
+                        loop {
+                            {
+                                let st = self.state.0.lock().unwrap();
+                                let recent: Vec<&ParsedFrame> = st.frames.iter().skip(baseline).collect();
+                                hit = match (&match_hex, want_frames) {
+                                    (_, Some(n)) => recent.len() as u64 >= n,
+                                    (Some(needle), _) => recent.iter().any(|f| {
+                                        f.bytes.iter().map(|b| format!("{b:02X}")).collect::<String>().contains(needle.as_str())
+                                    }),
+                                    _ => false,
+                                };
+                            }
+                            if hit { break; }
+                            let now = Instant::now();
+                            if now >= interval_end || now >= deadline { break; }
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        if hit { break; }
+                    }
+                    if !hit { timed_out = true; }
+                    if Instant::now() >= deadline { break; }
+                }
                 other => return Err(format!("unknown orchestrator action: {other}")),
             }
         }
@@ -571,6 +625,20 @@ mod tests {
     #[test]
     fn parse_hex_roundtrip() {
         assert_eq!(parse_hex_bytes("0A FF"), vec![0x0A, 0xFF]);
+    }
+
+    #[test]
+    fn poll_action_requires_a_probe() {
+        // Regression: `poll` used to be rejected outright ("not supported").
+        // It now runs; a poll without a probe must complain about the probe,
+        // not about the action.
+        let manager = SerialManager::new();
+        let session = OrchestratorSession::attach(Arc::new(profile("sum-complement")), "c-poll".into(), manager);
+        let err = match session.run_actions(&[json!({"type": "poll", "intervalMs": 10, "timeoutMs": 50})], None) {
+            Ok(_) => panic!("a poll without a probe must fail"),
+            Err(error) => error,
+        };
+        assert!(err.contains("poll.send"), "unexpected error: {err}");
     }
 
     #[test]

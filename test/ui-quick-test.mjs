@@ -6,12 +6,17 @@
  *   node test/ui-quick-test.mjs [chrome-path]
  */
 import { spawn } from 'node:child_process'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { once } from 'node:events'
 
 const CHROME = process.argv[2] || process.env.CHROME_PATH || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
+
+if (!existsSync(CHROME)) {
+  console.log(`skipped: Chrome not found at ${CHROME} (set CHROME_PATH to run this test)`)
+  process.exit(0)
+}
 const HUB_PORT = 8843
 
 let failures = 0
