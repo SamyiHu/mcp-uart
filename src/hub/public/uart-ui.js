@@ -50,6 +50,10 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     asciiWidth: 210,
     sendText: '',
     lineEnding: '\r\n',
+    /** Saved one-click commands: [{ label, text }]. Persisted with the prefs. */
+    quick: [],
+    /** Repeat-send state: interval timer handle plus its counters. */
+    auto: { on: false, timer: 0, intervalMs: 500, count: 0, sent: 0 },
     signals: { dtr: true, rts: true },
     busy: false,
     stream: null,
@@ -433,6 +437,33 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       renderTelemetry()
     },
   })
+  refs.exportCsv = el('button', {
+    class: 'uart-button',
+    type: 'button',
+    text: t('exportCsv'),
+    title: t('exportHint'),
+    onclick: () => exportFrames('csv'),
+  })
+  refs.exportJson = el('button', {
+    class: 'uart-button',
+    type: 'button',
+    text: t('exportJson'),
+    title: t('exportHint'),
+    onclick: () => exportFrames('json'),
+  })
+  refs.replay = el('button', {
+    class: 'uart-button',
+    type: 'button',
+    text: t('replay'),
+    title: t('replayHint'),
+    onclick: () => pickReplayFile(),
+  })
+  refs.replayInput = el('input', {
+    type: 'file',
+    accept: '.json,.csv,.txt',
+    style: { display: 'none' },
+    onchange: (event) => { replayFile(event.target.files?.[0] ?? null); event.target.value = '' },
+  })
 
   refs.spark = el('svg', {
     class: 'uart-spark',
@@ -459,6 +490,9 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       el('span', { class: 'uart-spacer' }),
       refs.count,
       refs.copyAll,
+      refs.exportCsv,
+      refs.exportJson,
+      refs.replay,
       refs.clear,
     ),
     el(
@@ -493,9 +527,59 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
   refs.lineEnding.append(el('option', { value: '\r\n', text: 'CRLF' }), el('option', { value: '\n', text: 'LF' }), el('option', { value: '', text: t('none') }))
   refs.send = el('button', { class: 'uart-button is-primary', type: 'button', text: t('send'), onclick: send, style: { width: '100%' } })
 
+  // Quick commands: one-click presets, saved with the other prefs.
+  refs.quickBar = el('div', { class: 'uart-quick' })
+  refs.quickAdd = el('button', {
+    class: 'uart-quick-add',
+    type: 'button',
+    text: '+',
+    title: t('quickAddHint'),
+    onclick: () => {
+      const text = state.sendText.trim()
+      if (text.length === 0) {
+        notify({ tone: 'info', text: t('quickNeedText') })
+        return
+      }
+      const label = window.prompt(t('quickLabelPrompt'), text.slice(0, 24))
+      if (label === null) return
+      state.quick.unshift({ label: label.trim() || text.slice(0, 24), text })
+      state.quick = state.quick.slice(0, 24)
+      savePrefs()
+      renderQuick()
+    },
+  })
+
+  // Repeat send: interval + optional count, start/stop in place.
+  refs.autoInterval = el('input', {
+    class: 'uart-input',
+    type: 'number',
+    min: '20',
+    step: '10',
+    value: '500',
+    style: { width: '78px' },
+    oninput: (event) => { state.auto.intervalMs = Math.max(20, Number(event.target.value) || 500) },
+  })
+  refs.autoCount = el('input', {
+    class: 'uart-input',
+    type: 'number',
+    min: '0',
+    step: '1',
+    value: '0',
+    style: { width: '68px' },
+    placeholder: '∞',
+    oninput: (event) => { state.auto.count = Math.max(0, Number(event.target.value) || 0) },
+  })
+  refs.autoToggle = el('button', {
+    class: 'uart-button',
+    type: 'button',
+    text: t('autoStart'),
+    onclick: () => (state.auto.on ? stopAuto() : startAuto()),
+  })
+
   const composer = el(
     'div',
     { class: 'uart-card uart-send-card' },
+    refs.quickBar,
     el(
       'div',
       { class: 'uart-composer' },
@@ -508,9 +592,17 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
           refs.lineEnding,
         ),
         refs.send,
+        el('div', { class: 'uart-auto-row' },
+          el('label', { class: 'uart-label', text: t('autoInterval') }),
+          refs.autoInterval,
+          el('label', { class: 'uart-label', text: t('autoCount') }),
+          refs.autoCount,
+          refs.autoToggle,
+        ),
         el('span', { class: 'uart-hint', text: t('sendHint') }),
       ),
     ),
+    refs.replayInput,
   )
 
   // orchestrator ---------------------------------------------------------------------
@@ -934,6 +1026,7 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
         ascii: state.asciiWidth,
         showHex: state.showHex,
         showAscii: state.showAscii,
+        quick: state.quick,
       }))
     } catch {
       /* storage disabled: the layout still works for this session */
@@ -947,6 +1040,12 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       if (Number.isFinite(saved.ascii)) state.asciiWidth = clamp(saved.ascii, 100, 620)
       if (typeof saved.showHex === 'boolean') state.showHex = saved.showHex
       if (typeof saved.showAscii === 'boolean') state.showAscii = saved.showAscii
+      if (Array.isArray(saved.quick)) {
+        state.quick = saved.quick
+          .filter((item) => item && typeof item.text === 'string')
+          .slice(0, 24)
+          .map((item) => ({ label: String(item.label ?? item.text).slice(0, 40), text: item.text }))
+      }
     } catch {
       /* ignore malformed prefs */
     }
@@ -1657,6 +1756,176 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     }
   }
 
+  /** Write one string immediately without touching the composer (quick/auto). */
+  async function sendString(text) {
+    if (!state.connected || !text) return false
+    try {
+      await postJson('api/write', { data: text + state.lineEnding, encoding: state.encoding })
+      return true
+    } catch (error) {
+      notify({ tone: 'error', text: t('sendFailed', { reason: errorText(error) }) })
+      return false
+    }
+  }
+
+  // ── quick commands ────────────────────────────────────────────────────────
+  function renderQuick() {
+    refs.quickBar.textContent = ''
+    if (state.quick.length === 0) {
+      refs.quickBar.append(el('span', { class: 'uart-hint', text: t('quickEmpty') }))
+    }
+    for (const [index, item] of state.quick.entries()) {
+      const chip = el('button', {
+        class: 'uart-quick-chip',
+        type: 'button',
+        title: item.text,
+        disabled: !state.connected,
+        onclick: () => { sendString(item.text) },
+      }, el('span', { text: item.label }))
+      chip.append(el('span', {
+        class: 'uart-quick-x',
+        text: '×',
+        title: t('quickRemove'),
+        onclick: (event) => {
+          event.stopPropagation()
+          state.quick.splice(index, 1)
+          savePrefs()
+          renderQuick()
+        },
+      }))
+      refs.quickBar.append(chip)
+    }
+    refs.quickBar.append(refs.quickAdd)
+  }
+
+  // ── repeat send ───────────────────────────────────────────────────────────
+  function syncAuto() {
+    refs.autoToggle.textContent = state.auto.on ? t('autoStop', { count: state.auto.sent }) : t('autoStart')
+    refs.autoToggle.classList.toggle('is-danger', state.auto.on)
+  }
+  function startAuto() {
+    if (!state.connected) { notify({ tone: 'info', text: t('autoNeedsConnection') }); return }
+    if (state.sendText.length === 0) { notify({ tone: 'info', text: t('autoNeedsText') }); return }
+    state.auto.on = true
+    state.auto.sent = 0
+    const tick = async () => {
+      if (!state.auto.on) return
+      const ok = await sendString(state.sendText)
+      if (ok) {
+        state.auto.sent += 1
+        syncAuto()
+      }
+      if (state.auto.count > 0 && state.auto.sent >= state.auto.count) stopAuto()
+    }
+    state.auto.timer = window.setInterval(tick, state.auto.intervalMs)
+    tick()
+    syncAuto()
+  }
+  function stopAuto() {
+    state.auto.on = false
+    if (state.auto.timer) {
+      window.clearInterval(state.auto.timer)
+      state.auto.timer = 0
+    }
+    syncAuto()
+  }
+
+  // ── export / replay ───────────────────────────────────────────────────────
+  function downloadFile(name, body, mime) {
+    try {
+      const blob = new Blob([body], { type: `${mime};charset=utf-8` })
+      const url = URL.createObjectURL(blob)
+      const link = el('a', { href: url, download: name })
+      document.body.append(link)
+      link.click()
+      link.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 2000)
+      return true
+    } catch (error) {
+      notify({ tone: 'error', text: t('exportFailed', { reason: errorText(error) }) })
+      return false
+    }
+  }
+
+  function currentFrames() {
+    const hexFilter = state.filter.hex.replace(/\s+/g, '').toUpperCase()
+    return state.frames.filter((frame) => passes(frame, hexFilter))
+  }
+
+  function exportFrames(format) {
+    const frames = currentFrames()
+    if (frames.length === 0) {
+      notify({ tone: 'info', text: t('exportEmpty') })
+      return
+    }
+    if (format === 'csv') {
+      const quote = (value) => `"${String(value).replace(/"/g, '""')}"`
+      const lines = ['time,direction,length,raw,data']
+      for (const frame of frames) {
+        lines.push([frame.timestamp, frame.direction, frame.length, frame.raw, quote(frameText(frame))].join(','))
+      }
+      if (downloadFile(`${state.port || 'serial'}_${Date.now()}.csv`, lines.join('\n'), 'text/csv')) {
+        notify({ tone: 'ok', text: t('exported', { count: frames.length }) })
+      }
+      return
+    }
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      port: state.port,
+      baudRate: Number(state.baud),
+      encoding: state.encoding,
+      frames: frames.map((frame) => ({
+        timestamp: frame.timestamp,
+        direction: frame.direction,
+        length: frame.length,
+        raw: frame.raw,
+        data: frameText(frame),
+      })),
+    }
+    if (downloadFile(`${state.port || 'serial'}_${Date.now()}.json`, JSON.stringify(payload, null, 2), 'application/json')) {
+      notify({ tone: 'ok', text: t('exported', { count: frames.length }) })
+    }
+  }
+
+  function pickReplayFile() {
+    if (!state.connected) {
+      notify({ tone: 'info', text: t('autoNeedsConnection') })
+      return
+    }
+    refs.replayInput.click()
+  }
+
+  /** Re-send frames from an exported JSON file, one every 100 ms. */
+  async function replayFile(file) {
+    if (!file) return
+    try {
+      const text = await file.text()
+      const parsed = JSON.parse(text)
+      const frames = (Array.isArray(parsed) ? parsed : parsed.frames ?? [])
+        .filter((frame) => frame && typeof frame.raw === 'string' && frame.raw.length > 0)
+        .slice(0, 500)
+      if (frames.length === 0) {
+        notify({ tone: 'info', text: t('replayEmpty') })
+        return
+      }
+      notify({ tone: 'info', text: t('replayStart', { count: frames.length }) })
+      let sent = 0
+      for (const frame of frames) {
+        if (!state.connected) break
+        try {
+          await postJson('api/write', { data: frame.raw, encoding: 'hex' })
+          sent += 1
+        } catch {
+          break
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 100))
+      }
+      notify({ tone: sent === frames.length ? 'ok' : 'error', text: t('replayDone', { sent, count: frames.length }) })
+    } catch (error) {
+      notify({ tone: 'error', text: t('replayFailed', { reason: errorText(error) }) })
+    }
+  }
+
   /**
    * Push the current encoding to the live connection.
    *
@@ -1730,6 +1999,8 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
 
   renderTape()
   renderTelemetry()
+  renderQuick()
+  syncAuto()
   sync()
   loadPorts()
   attachIfNeeded()
@@ -1838,6 +2109,29 @@ const ZH = {
   emptyFilteredBody: '放宽过滤条件试试。',
   sendPlaceholder: '输入要发送的数据…',
   sendHint: 'Ctrl+Enter 发送',
+  exportCsv: '导出 CSV',
+  exportJson: '导出 JSON',
+  exportHint: '导出当前过滤后的帧',
+  exported: '已导出 {count} 帧',
+  exportEmpty: '没有可导出的帧',
+  exportFailed: '导出失败：{reason}',
+  replay: '回放',
+  replayHint: '选择导出的 JSON 文件，按 100ms 间隔重新发送',
+  replayStart: '开始回放 {count} 帧…',
+  replayDone: '回放完成：{sent}/{count}',
+  replayEmpty: '文件里没有可回放的帧',
+  replayFailed: '回放失败：{reason}',
+  quickEmpty: '快捷指令：写好内容后点 + 保存',
+  quickAddHint: '把当前输入保存为快捷指令',
+  quickNeedText: '先在输入框输入内容',
+  quickLabelPrompt: '快捷指令名称',
+  quickRemove: '删除这条快捷指令',
+  autoInterval: '间隔(ms)',
+  autoCount: '次数',
+  autoStart: '循环发送',
+  autoStop: '停止 ({count})',
+  autoNeedsConnection: '先连接串口',
+  autoNeedsText: '先输入要发送的内容',
   send: '发送',
   lineEnding: '行尾',
   none: '无',
@@ -1973,6 +2267,29 @@ const EN = {
   emptyFilteredBody: 'Try a looser filter.',
   sendPlaceholder: 'Type data to send…',
   sendHint: 'Ctrl+Enter sends',
+  exportCsv: 'Export CSV',
+  exportJson: 'Export JSON',
+  exportHint: 'Export the frames that pass the current filter',
+  exported: 'Exported {count} frame(s)',
+  exportEmpty: 'No frames to export',
+  exportFailed: 'Export failed: {reason}',
+  replay: 'Replay',
+  replayHint: 'Pick an exported JSON file and re-send it at 100 ms intervals',
+  replayStart: 'Replaying {count} frame(s)…',
+  replayDone: 'Replay finished: {sent}/{count}',
+  replayEmpty: 'No replayable frames in that file',
+  replayFailed: 'Replay failed: {reason}',
+  quickEmpty: 'Quick commands: type a command, then press +',
+  quickAddHint: 'Save the current input as a quick command',
+  quickNeedText: 'Type something first',
+  quickLabelPrompt: 'Quick command name',
+  quickRemove: 'Remove this quick command',
+  autoInterval: 'Interval (ms)',
+  autoCount: 'Repeat',
+  autoStart: 'Repeat send',
+  autoStop: 'Stop ({count})',
+  autoNeedsConnection: 'Connect a port first',
+  autoNeedsText: 'Type the payload first',
   send: 'Send',
   lineEnding: 'Line ending',
   none: 'None',
@@ -2263,6 +2580,26 @@ const CSS = `
 .uart-textarea::placeholder { color: var(--uart-ink-3); opacity: 1; }
 .uart-composer-side { display: flex; flex-direction: column; gap: 6px; align-items: stretch; flex: none; }
 .uart-hint { color: var(--uart-text-2); font-size: 10.5px; text-align: right; white-space: nowrap; }
+.uart-quick { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; }
+.uart-quick-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  max-width: 220px; padding: 3px 8px;
+  border: 1px solid var(--uart-border); border-radius: 999px;
+  background: transparent; color: var(--uart-text);
+  font-size: 11px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.uart-quick-chip:hover:not(:disabled) { border-color: var(--uart-accent); color: var(--uart-accent); }
+.uart-quick-chip:disabled { opacity: 0.45; cursor: default; }
+.uart-quick-x { color: var(--uart-ink-3); font-size: 12px; line-height: 1; }
+.uart-quick-x:hover { color: var(--uart-error); }
+.uart-quick-add {
+  width: 20px; height: 20px; padding: 0; line-height: 1;
+  border: 1px dashed var(--uart-border); border-radius: 999px;
+  background: transparent; color: var(--uart-text-2); cursor: pointer; font-size: 12px;
+}
+.uart-quick-add:hover { border-color: var(--uart-accent); color: var(--uart-accent); }
+.uart-auto-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.uart-auto-row .uart-label { font-size: 10.5px; }
 .uart-banner { display: flex; align-items: center; gap: 8px; padding: 7px 12px; border-radius: 9px; border: 1px solid var(--uart-border); background: transparent; font-size: 12px; }
 .uart-banner.is-ok { border-color: color-mix(in srgb, var(--uart-ok) 40%, transparent); background: color-mix(in srgb, var(--uart-ok) 8%, transparent); }
 .uart-banner.is-error { border-color: color-mix(in srgb, var(--uart-danger) 40%, transparent); background: color-mix(in srgb, var(--uart-danger) 7%, transparent); }
