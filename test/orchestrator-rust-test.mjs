@@ -5,9 +5,24 @@
  */
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { existsSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { resolveUartd } from '../scripts/ensure-uartd.mjs'
 
-const EXE = process.env.UARTD_BIN || 'E:/cargo-target/uartd/release/uartd.exe'
-const PROFILES = 'E:/Desktop_Projects/小程序/MCP_Uart/src/orchestrator/profiles'
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+const PROFILES = join(ROOT, 'src', 'orchestrator', 'profiles')
+
+// Resolve the daemon the same way the product does; skip when this machine has
+// no binary at all (a source checkout without Rust and without a prebuilt).
+let EXE = process.env.UARTD_BIN
+if (!EXE) {
+  try { EXE = resolveUartd() } catch { EXE = null }
+}
+if (!EXE || !existsSync(EXE)) {
+  console.log('skipped: no uartd binary available (set UARTD_BIN or run npm run build:rust)')
+  process.exit(0)
+}
 
 let failures = 0
 function check(name, fn) {

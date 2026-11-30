@@ -10,9 +10,13 @@
  */
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
+import { resolveUartd } from '../scripts/ensure-uartd.mjs'
 import { createAgentTools } from '../dsh-plugin/tools/agent-tools.js'
 
-const EXE = process.argv[2] || process.env.UARTD_BIN || 'E:/cargo-target/uartd/release/uartd.exe'
+let EXE = process.argv[2] || process.env.UARTD_BIN
+if (!EXE) {
+  try { EXE = resolveUartd() } catch { EXE = null }
+}
 
 /**
  * Actions the daemon has but the plugin intentionally does not, per tool, with

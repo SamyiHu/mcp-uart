@@ -5,6 +5,12 @@ on:
     branches: [master, rust-test]
   pull_request:
 
+# A new push supersedes the previous run, so a burst of commits does not queue
+# up (and mail) a failure for every intermediate state.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     strategy:
@@ -20,6 +26,10 @@ jobs:
           node-version: '22'
 
       - uses: dtolnay/rust-toolchain@stable
+
+      - name: Linux serial dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
 
       - name: Rust tests
         run: cargo test --manifest-path rust/Cargo.toml
