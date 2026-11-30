@@ -126,6 +126,28 @@ npm publish dist-publish
 npm publish packages/win32-x64   # one per platform package
 ```
 
+### Releasing (GitHub Actions)
+
+Nothing is compiled on a developer machine. Pushing a tag builds all five
+targets on GitHub runners, attaches the archives to the GitHub Release and
+publishes npm when `NPM_TOKEN` is configured:
+
+```bash
+git tag v1.5.1
+git push origin v1.5.1
+```
+
+| Artifact | Contents |
+|---|---|
+| `uartd-win32-x64.zip` | static MSVC build + SHA-256 |
+| `uartd-linux-x64.tar.gz` | musl static build |
+| `uartd-linux-arm64.tar.gz` | musl static build |
+| `uartd-darwin-arm64.tar.gz` | Apple silicon |
+| `uartd-darwin-x64.tar.gz` | Intel Mac |
+
+The archives are usable on their own (`uartd hub --port 8787`), so people who
+do not use Node can download a binary straight from the Release page.
+
 ## Setup
 
 ### Claude Code

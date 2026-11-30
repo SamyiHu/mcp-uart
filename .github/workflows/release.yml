@@ -1,0 +1,153 @@
+name: release
+
+# Tag-driven release: build every platform binary on GitHub runners, attach the
+# archives to a GitHub Release, and (when NPM_TOKEN is set) publish the npm
+# packages. Nothing is compiled or committed from a developer machine.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release (defaults to package.json)'
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win32-x64
+            target: x86_64-pc-windows-msvc
+            static: '1'
+            archive: zip
+          - os: ubuntu-latest
+            platform: linux-x64
+            target: x86_64-unknown-linux-musl
+            static: '1'
+            apt: musl-tools
+            linker: musl-gcc
+            archive: tar.gz
+          - os: ubuntu-latest
+            platform: linux-arm64
+            target: aarch64-unknown-linux-musl
+            static: '1'
+            apt: musl-tools gcc-aarch64-linux-gnu
+            linker: aarch64-linux-gnu-gcc
+            archive: tar.gz
+          - os: macos-latest
+            platform: darwin-arm64
+            target: aarch64-apple-darwin
+            static: '0'
+            archive: tar.gz
+          - os: macos-latest
+            platform: darwin-x64
+            target: x86_64-apple-darwin
+            static: '0'
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extra toolchain
+        if: matrix.apt != ''
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ matrix.static == '1' && '-C target-feature=+crt-static' || '' }}
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: ${{ matrix.linker }}
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: ${{ matrix.linker }}
+        run: cargo build --release --locked --manifest-path rust/Cargo.toml --target ${{ matrix.target }}
+
+      - name: Collect binary
+        shell: bash
+        run: |
+          EXT=""
+          [ "${{ matrix.os }}" = "windows-latest" ] && EXT=".exe"
+          mkdir -p out
+          cp "rust/target/${{ matrix.target }}/release/uartd$EXT" "out/uartd$EXT"
+          node -e "
+            const { createHash } = require('node:crypto');
+            const fs = require('node:fs');
+            const buf = fs.readFileSync('out/uartd$EXT');
+            fs.writeFileSync('out/uartd$EXT.sha256', createHash('sha256').update(buf).digest('hex') + '  uartd$EXT\n');
+          "
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            (cd out && 7z a -tzip "../uartd-${{ matrix.platform }}.zip" .)
+          else
+            tar -czf "uartd-${{ matrix.platform }}.tar.gz" -C out .
+          fi
+
+      - name: Platform npm package
+        shell: bash
+        run: node scripts/build-platform-package.mjs --binary "out/uartd${{ matrix.os == 'windows-latest' && '.exe' || '' }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: |
+            uartd-${{ matrix.platform }}.*
+            packages/${{ matrix.platform }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build host package
+        run: npm ci --ignore-scripts && npm run build
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Attach binaries to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*/uartd-*.zip
+            artifacts/*/uartd-*.tar.gz
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+
+      - name: Stage npm packages
+        run: |
+          mkdir -p staging
+          for dir in artifacts/*/*/; do
+            name=$(node -p "require('./$dir/package.json').name")
+            mkdir -p "staging/$name"
+            cp -r "$dir"/. "staging/$name/"
+          done
+          ls -R staging | head -40
+
+      - name: Publish to npm
+        if: env.NPM_TOKEN != ''
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          echo "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}" > ~/.npmrc
+          for dir in staging/*/; do
+            npm publish "$dir" --access public || echo "skip $dir"
+          done
+          npm run prepare:publish
+          npm publish dist-publish --access public
