@@ -133,7 +133,8 @@ jobs:
       - name: Stage npm packages
         run: |
           mkdir -p staging
-          for dir in artifacts/*/*/; do
+          # Each artifact holds packages/<platform>/<name>/package.json
+          for dir in artifacts/*/packages/*/; do
             name=$(node -p "require('./$dir/package.json').name")
             mkdir -p "staging/$name"
             cp -r "$dir"/. "staging/$name/"
