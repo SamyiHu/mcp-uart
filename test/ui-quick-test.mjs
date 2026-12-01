@@ -198,6 +198,30 @@ try {
     assert(/\[0\]/.test(output), `missing step detail: ${output.slice(0, 160)}`)
   })
 
+  await check('capture fields stay aligned with their labels', async () => {
+    const raw = await evaluate(`(() => {
+      const fields = [...document.querySelectorAll('.uart-capture-body .uart-cap-field')]
+      const problems = []
+      for (const field of fields) {
+        const label = field.querySelector('.uart-cap-label')
+        const control = field.querySelector('input, button')
+        if (!label || !control) continue
+        const l = label.getBoundingClientRect()
+        const c = control.getBoundingClientRect()
+        // The control must sit directly under its own label and share its left edge.
+        if (c.top < l.bottom - 1) problems.push('control above label: ' + label.textContent)
+        if (Math.abs(c.left - l.left) > 2) problems.push('left edge differs: ' + label.textContent)
+      }
+      const body = document.querySelector('.uart-capture-body')
+      const overflow = body ? body.scrollWidth - body.clientWidth : 0
+      return JSON.stringify({ fields: fields.length, problems, overflow })
+    })()`)
+    const { fields, problems, overflow } = JSON.parse(raw)
+    assert(fields >= 6, `expected the capture form fields, got ${fields}`)
+    assert(problems.length === 0, problems.join('; '))
+    assert(overflow <= 1, `capture body overflows horizontally by ${overflow}px`)
+  })
+
   ws.close()
 } finally {
   chrome.kill()

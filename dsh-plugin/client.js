@@ -831,11 +831,11 @@ window.__ModuleLoader__.load({
 
       // capture / timeline tab: the same primitives the agent calls, for humans -----
       refs.capSend = el('input', { class: 'uart-input', placeholder: t('capSendPlaceholder') })
-      refs.capFrames = el('input', { class: 'uart-input', type: 'number', min: '1', placeholder: 'N', style: { width: '70px' } })
-      refs.capBytes = el('input', { class: 'uart-input', type: 'number', min: '1', placeholder: 'N', style: { width: '70px' } })
-      refs.capUntil = el('input', { class: 'uart-input', placeholder: 'FF0D0A', style: { width: '110px' } })
-      refs.capTimeout = el('input', { class: 'uart-input', type: 'number', min: '50', value: '3000', style: { width: '84px' } })
-      refs.capSilence = el('input', { class: 'uart-input', type: 'number', min: '0', placeholder: '—', style: { width: '84px' } })
+      refs.capFrames = el('input', { class: 'uart-input', type: 'number', min: '1', placeholder: 'N' })
+      refs.capBytes = el('input', { class: 'uart-input', type: 'number', min: '1', placeholder: 'N' })
+      refs.capUntil = el('input', { class: 'uart-input', placeholder: 'FF0D0A' })
+      refs.capTimeout = el('input', { class: 'uart-input', type: 'number', min: '50', value: '3000' })
+      refs.capSilence = el('input', { class: 'uart-input', type: 'number', min: '0', placeholder: '—' })
       refs.capRun = el('button', { class: 'uart-button is-primary', type: 'button', 'data-action': 'capture-run', text: t('capRun'), onclick: () => runCapture() })
       refs.capTimeline = el('textarea', {
         class: 'uart-textarea',
@@ -845,28 +845,45 @@ window.__ModuleLoader__.load({
       refs.capTimelineRun = el('button', { class: 'uart-button', type: 'button', 'data-action': 'timeline-run', text: t('capTimelineRun'), onclick: () => runTimeline() })
       refs.capOutput = el('pre', { class: 'uart-capture-output', text: '' })
 
+      // One labelled control per cell: the panel's generic inputs are width:100%,
+      // so they must sit in a grid, not in a wrapping flex row (that split every
+      // label from its input and looked misaligned).
+      const capField = (label, control) => el(
+        'label',
+        { class: 'uart-cap-field' },
+        el('span', { class: 'uart-cap-label', text: label }),
+        control,
+      )
+
       const captureBody = el(
         'div',
         { class: 'uart-body uart-capture-body', style: { display: 'none' } },
         el(
           'div',
-          { class: 'uart-card uart-tape-card', style: { flex: '1 1 auto', minWidth: 0, gap: '8px' } },
-          el('div', { class: 'uart-tape-row' },
-            el('label', { class: 'uart-label', text: t('capLabelSend') }), refs.capSend,
-            el('label', { class: 'uart-label', text: t('capLabelFrames') }), refs.capFrames,
-            el('label', { class: 'uart-label', text: t('capLabelBytes') }), refs.capBytes,
-            el('label', { class: 'uart-label', text: t('capLabelUntil') }), refs.capUntil,
+          { class: 'uart-card uart-tape-card uart-cap-card' },
+          el(
+            'div',
+            { class: 'uart-cap-grid' },
+            capField(t('capLabelSend'), refs.capSend),
+            capField(t('capLabelFrames'), refs.capFrames),
+            capField(t('capLabelBytes'), refs.capBytes),
+            capField(t('capLabelUntil'), refs.capUntil),
+            capField(t('capLabelTimeout'), refs.capTimeout),
+            capField(t('capLabelSilence'), refs.capSilence),
+            el('label', { class: 'uart-cap-field uart-cap-action' },
+              el('span', { class: 'uart-cap-label', text: ' ' }),
+              refs.capRun,
+            ),
           ),
-          el('div', { class: 'uart-tape-row' },
-            el('label', { class: 'uart-label', text: t('capLabelTimeout') }), refs.capTimeout,
-            el('label', { class: 'uart-label', text: t('capLabelSilence') }), refs.capSilence,
-            refs.capRun,
+          el(
+            'div',
+            { class: 'uart-cap-timeline' },
+            el('div', { class: 'uart-cap-timeline-head' },
+              refs.capTimelineRun,
+              el('span', { class: 'uart-hint', text: t('capTimelineHint') }),
+            ),
+            refs.capTimeline,
           ),
-          el('div', { class: 'uart-tape-row' },
-            el('label', { class: 'uart-label', text: t('capLabelTimeline') }), refs.capTimelineRun,
-            el('span', { class: 'uart-hint', text: t('capTimelineHint') }),
-          ),
-          refs.capTimeline,
           refs.capOutput,
         ),
       )
@@ -2954,10 +2971,24 @@ window.__ModuleLoader__.load({
     .uart-search-input { flex: 0 1 260px; height: 24px; font-size: 11.5px; }
     .uart-search-count { font-size: 11px; color: var(--uart-text-2); font-variant-numeric: tabular-nums; }
     .uart-search-count.is-empty { color: var(--uart-error); }
-    .uart-capture-body { display: flex; flex-direction: column; gap: 8px; overflow: auto; }
-    .uart-capture-body .uart-tape-row { gap: 8px; flex-wrap: wrap; align-items: center; }
+    .uart-capture-body { display: flex; flex-direction: column; gap: 10px; overflow: auto; min-width: 0; }
+    .uart-cap-card { flex: 1 1 auto; min-height: 0; width: 100%; gap: 10px; }
+    .uart-cap-grid {
+      display: grid; flex: none;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 8px 12px; align-items: end;
+    }
+    .uart-cap-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+    .uart-cap-label { font-size: 10.5px; color: var(--uart-text-2); white-space: nowrap; }
+    .uart-cap-field .uart-input { width: 100%; min-width: 0; }
+    .uart-cap-action { justify-content: flex-end; }
+    .uart-cap-action .uart-button { width: 100%; white-space: nowrap; }
+    .uart-cap-timeline { display: flex; flex-direction: column; gap: 6px; flex: none; }
+    .uart-cap-timeline-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .uart-cap-timeline .uart-textarea { min-height: 92px; }
     .uart-capture-output {
-      margin: 0; padding: 10px 12px; min-height: 120px;
+      margin: 0; padding: 10px 12px; min-height: 140px;
+      flex: 1 1 auto; min-width: 0;
       border: 1px solid var(--uart-border); border-radius: 8px;
       background: var(--uart-bg); color: var(--uart-text);
       font: 11.5px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -3172,6 +3203,11 @@ window.__ModuleLoader__.load({
     .uart-root.is-narrow .uart-port-group > .uart-port-field { grid-column: 1 / -1; }
     .uart-root.is-narrow .uart-signal-group { display: none; }
     .uart-root.is-tight { padding: 12px; }
+    /* Narrow panel: the tab strip drops to its own row instead of squeezing the
+       title into a vertical sliver. */
+    .uart-root.is-tight .uart-header { flex-wrap: wrap; gap: 8px 16px; }
+    .uart-root.is-tight .uart-tabs { flex: 1 1 100%; justify-content: flex-start; }
+    .uart-root.is-tight .uart-title { font-size: 14px; }
     /* Too small to lay out: keep a usable content width and let the host scroll it
        horizontally, so a squeezed panel stays reachable instead of being cut. */
     .uart-root.is-tiny {
