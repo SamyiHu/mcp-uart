@@ -27,7 +27,7 @@ const version = pkg.version
 if (existsSync(OUT)) rmSync(OUT, { recursive: true, force: true })
 mkdirSync(OUT, { recursive: true })
 
-for (const entry of ['dist', 'bin', 'scripts/ensure-uartd.mjs', 'README.md', 'LICENSE']) {
+for (const entry of ['dist', 'bin', 'scripts/ensure-uartd.mjs', 'README.md', 'README.zh-CN.md', 'LICENSE']) {
   const from = join(ROOT, entry)
   if (!existsSync(from)) continue
   cpSync(from, join(OUT, entry), { recursive: true })

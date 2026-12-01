@@ -44,7 +44,8 @@
     "README.md",
     "LICENSE",
     "bin",
-    "scripts/ensure-uartd.mjs"
+    "scripts/ensure-uartd.mjs",
+    "README.zh-CN.md"
   ],
   "keywords": [
     "mcp",
