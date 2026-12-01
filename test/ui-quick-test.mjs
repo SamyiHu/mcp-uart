@@ -222,6 +222,34 @@ try {
     assert(overflow <= 1, `capture body overflows horizontally by ${overflow}px`)
   })
 
+  await check('the telemetry strip is a plain inline line', async () => {
+    const raw = await evaluate(`(() => {
+      const row = document.querySelector('.uart-tape-meta')
+      const tele = document.querySelector('.uart-telemetry')
+      if (!row || !tele) return JSON.stringify({ ok: false })
+      const cs = getComputedStyle(tele)
+      const r = tele.getBoundingClientRect()
+      const rowRect = row.getBoundingClientRect()
+      return JSON.stringify({
+        ok: true,
+        border: cs.borderTopWidth + cs.borderLeftWidth,
+        background: cs.backgroundColor,
+        // Left-aligned with the toolbar row it belongs to.
+        alignedLeft: Math.abs(r.left - rowRect.left) < 40,
+        hasRate: !!tele.querySelector('.uart-rate'),
+        hasTally: !!tele.querySelector('.uart-tally'),
+        svgCount: document.querySelectorAll('.uart-tape-head svg').length,
+      })
+    })()`)
+    const info = JSON.parse(raw)
+    assert(info.ok, 'telemetry strip missing')
+    assert(info.border === '0px0px', `telemetry must not draw a border, got ${info.border}`)
+    assert(info.background === 'rgba(0, 0, 0, 0)', `telemetry must stay transparent, got ${info.background}`)
+    assert(info.alignedLeft, 'telemetry is not aligned with its row')
+    assert(info.hasRate && info.hasTally, 'telemetry must contain the rate and the RX/TX totals')
+    assert(info.svgCount === 0, 'the toolbar must not render an empty sparkline box')
+  })
+
   ws.close()
 } finally {
   chrome.kill()

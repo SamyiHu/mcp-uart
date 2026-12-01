@@ -493,12 +493,6 @@ window.__ModuleLoader__.load({
         onchange: (event) => { replayFile(event.target.files?.[0] ?? null); event.target.value = '' },
       })
 
-      refs.spark = el('svg', {
-        class: 'uart-spark',
-        viewBox: '0 0 120 24',
-        preserveAspectRatio: 'none',
-        'aria-hidden': 'true',
-      })
       refs.rateLabel = el('span', { class: 'uart-rate', text: '0/s' })
       // Direction totals, as text. A full-width RX bar used to sit here and read
       // like a progress bar ("is it 100% done?"), when it only meant "no TX yet".
@@ -562,9 +556,7 @@ window.__ModuleLoader__.load({
         el(
           'div',
           { class: 'uart-tape-row uart-tape-meta' },
-          refs.spark,
-          refs.rateLabel,
-          refs.tally,
+          el('span', { class: 'uart-telemetry' }, refs.rateLabel, refs.tally),
           el('span', { class: 'uart-spacer' }),
           refs.hexToggle,
           el('label', { class: 'uart-toggle' }, refs.ascii, t('ascii')),
@@ -1107,30 +1099,6 @@ window.__ModuleLoader__.load({
        */
       function renderTelemetry() {
         const rates = state.rate
-        const peak = Math.max(1, ...rates)
-        const step = 120 / rates.length
-        const points = rates
-          .map((value, index) => {
-            const x = (index * step + step / 2).toFixed(1)
-            const y = (22 - (value / peak) * 20).toFixed(1)
-            return `${x},${y}`
-          })
-          .join(' ')
-
-        const ns = 'http://www.w3.org/2000/svg'
-        refs.spark.textContent = ''
-        const area = document.createElementNS(ns, 'polygon')
-        area.setAttribute('points', `0,24 ${points} 120,24`)
-        area.setAttribute('fill', 'currentColor')
-        area.setAttribute('opacity', '0.12')
-        const line = document.createElementNS(ns, 'polyline')
-        line.setAttribute('points', points)
-        line.setAttribute('fill', 'none')
-        line.setAttribute('stroke', 'currentColor')
-        line.setAttribute('stroke-width', '1.3')
-        line.setAttribute('stroke-linejoin', 'round')
-        refs.spark.append(area, line)
-
         // Average over the last 5 seconds: a single bucket reads 0 right after a
         // tick even on a live link, which looked like "no data".
         const recent = rates.slice(-5)
@@ -2889,12 +2857,20 @@ window.__ModuleLoader__.load({
     .uart-tape-head { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px 7px; border-bottom: 1px solid var(--uart-border); background: transparent; }
     .uart-tape-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .uart-tape-meta { gap: 10px; color: var(--uart-text-2); font-size: 11px; }
-    .uart-spark { width: 120px; height: 24px; flex: none; color: var(--uart-brand); }
     .uart-rate { font-size: 11px; color: var(--uart-text-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
     .uart-rate.is-idle { opacity: 0.55; }
-    .uart-tally-group { display: inline-flex; align-items: baseline; gap: 10px; font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-    .uart-tally.is-rx { color: var(--uart-ok); }
-    .uart-tally.is-tx { color: var(--uart-brand); }
+    /* Rate + totals read as one quiet line; the direction colour lives in a dot so
+       the numbers stay legible against any theme background. */
+    .uart-telemetry {
+      display: inline-flex; align-items: center; gap: 12px;
+      font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap;
+      color: var(--uart-text-2);
+    }
+    .uart-tally-group { display: inline-flex; align-items: center; gap: 12px; }
+    .uart-tally { display: inline-flex; align-items: center; gap: 5px; color: var(--uart-text); }
+    .uart-tally::before { content: ''; width: 6px; height: 6px; border-radius: 50%; flex: none; }
+    .uart-tally.is-rx::before { background: var(--uart-ok); }
+    .uart-tally.is-tx::before { background: var(--uart-brand); }
     .uart-tape-head .uart-input { height: 26px; width: 118px; font-size: 11.5px; }
     .uart-tape-head .uart-select { height: 26px; width: auto; font-size: 11.5px; }
     .uart-spacer { flex: 1 1 auto; }
