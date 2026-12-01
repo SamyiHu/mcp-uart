@@ -2945,7 +2945,12 @@ const CSS = `
 /* Capture page: three labelled sections (conditions / timeline / result) on one
    card. Section titles are small labels, the action row is the only place a
    button lives, and the result pane owns the remaining height. */
-.uart-capture-body { display: flex; flex-direction: column; overflow: auto; min-width: 0; }
+.uart-capture-body {
+  display: flex; flex-direction: column; overflow: auto; min-width: 0;
+  /* Reserve the scrollbar lane: without it the scrollbar paints over the
+     primary button that sits flush against the right edge. */
+  scrollbar-gutter: stable;
+}
 .uart-cap-card { flex: 1 1 auto; min-height: 0; width: 100%; padding: 16px; gap: 18px; }
 .uart-cap-section { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .uart-cap-section + .uart-cap-section { padding-top: 16px; border-top: 1px solid var(--uart-border); }
