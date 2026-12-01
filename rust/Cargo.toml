@@ -1,6 +1,6 @@
 [package]
 name = "uartd"
-version = "1.6.0"
+version = "1.6.1"
 edition = "2021"
 description = "Serial port daemon: MCP stdio server + local HTTP/SSE hub for the UART console"
 license = "MIT"
