@@ -250,6 +250,24 @@ try {
     assert(info.svgCount === 0, 'the toolbar must not render an empty sparkline box')
   })
 
+  await check('the capture page groups its work into three sections', async () => {
+    const raw = await evaluate(`(() => {
+      const titles = [...document.querySelectorAll('.uart-cap-section-title')].map(t => t.textContent.trim())
+      const actions = document.querySelector('.uart-cap-actions')
+      const output = document.querySelector('.uart-capture-output')
+      return JSON.stringify({
+        titles,
+        actionInsideRow: !!(actions && actions.querySelector('button')),
+        hasEmptyHint: !!(output && output.getAttribute('data-empty')),
+        outputEmpty: output ? output.textContent.trim().length === 0 : false,
+      })
+    })()`)
+    const info = JSON.parse(raw)
+    assert(info.titles.length === 3, `expected 3 sections, got ${info.titles.length}`)
+    assert(info.actionInsideRow, 'the primary action must live in the action row')
+    assert(info.hasEmptyHint, 'the result pane must carry an empty-state hint')
+  })
+
   ws.close()
 } finally {
   chrome.kill()

@@ -835,7 +835,7 @@ window.__ModuleLoader__.load({
         placeholder: t('capTimelinePlaceholder'),
       })
       refs.capTimelineRun = el('button', { class: 'uart-button', type: 'button', 'data-action': 'timeline-run', text: t('capTimelineRun'), onclick: () => runTimeline() })
-      refs.capOutput = el('pre', { class: 'uart-capture-output', text: '' })
+      refs.capOutput = el('pre', { class: 'uart-capture-output', 'data-empty': t('capEmptyHint') })
 
       // One labelled control per cell: the panel's generic inputs are width:100%,
       // so they must sit in a grid, not in a wrapping flex row (that split every
@@ -847,36 +847,45 @@ window.__ModuleLoader__.load({
         control,
       )
 
+      const capSection = (title, ...children) => el(
+        'section',
+        { class: 'uart-cap-section' },
+        el('h3', { class: 'uart-cap-section-title', text: title }),
+        ...children,
+      )
+
       const captureBody = el(
         'div',
         { class: 'uart-body uart-capture-body', style: { display: 'none' } },
         el(
           'div',
           { class: 'uart-card uart-tape-card uart-cap-card' },
-          el(
-            'div',
-            { class: 'uart-cap-grid' },
-            capField(t('capLabelSend'), refs.capSend),
-            capField(t('capLabelFrames'), refs.capFrames),
-            capField(t('capLabelBytes'), refs.capBytes),
-            capField(t('capLabelUntil'), refs.capUntil),
-            capField(t('capLabelTimeout'), refs.capTimeout),
-            capField(t('capLabelSilence'), refs.capSilence),
-            el('label', { class: 'uart-cap-field uart-cap-action' },
-              el('span', { class: 'uart-cap-label', text: ' ' }),
-              refs.capRun,
+          capSection(
+            t('capSectionConditions'),
+            el(
+              'div',
+              { class: 'uart-cap-grid' },
+              el('div', { class: 'uart-cap-field is-wide' },
+                el('span', { class: 'uart-cap-label', text: t('capLabelSend') }),
+                refs.capSend,
+              ),
+              capField(t('capLabelFrames'), refs.capFrames),
+              capField(t('capLabelBytes'), refs.capBytes),
+              capField(t('capLabelUntil'), refs.capUntil),
+              capField(t('capLabelTimeout'), refs.capTimeout),
+              capField(t('capLabelSilence'), refs.capSilence),
             ),
+            el('div', { class: 'uart-cap-actions' }, refs.capRun),
           ),
-          el(
-            'div',
-            { class: 'uart-cap-timeline' },
+          capSection(
+            t('capSectionTimeline'),
             el('div', { class: 'uart-cap-timeline-head' },
               refs.capTimelineRun,
               el('span', { class: 'uart-hint', text: t('capTimelineHint') }),
             ),
             refs.capTimeline,
           ),
-          refs.capOutput,
+          capSection(t('capSectionResult'), refs.capOutput),
         ),
       )
 
@@ -2420,6 +2429,10 @@ window.__ModuleLoader__.load({
       capTimelineHead: '时序 {steps} 步 / {frames} 帧 / {elapsed}ms · 最大抖动 {jitter}ms',
       capTimelineBadLine: '无法解析这一行：{line}',
       capTimelineEmpty: '时序计划是空的',
+      capSectionConditions: '采集条件',
+      capSectionTimeline: '时序计划',
+      capSectionResult: '结果',
+      capEmptyHint: '还没有采集。设置条件后点「开始采集」，或在下面执行一次时序计划。',
       exportCsv: '导出 CSV',
       exportJson: '导出 JSON',
       exportHint: '导出当前过滤后的帧',
@@ -2603,6 +2616,10 @@ window.__ModuleLoader__.load({
       capTimelineHead: 'timeline {steps} steps / {frames} frames / {elapsed}ms · max jitter {jitter}ms',
       capTimelineBadLine: 'cannot parse line: {line}',
       capTimelineEmpty: 'the timeline is empty',
+      capSectionConditions: 'Capture conditions',
+      capSectionTimeline: 'Timeline',
+      capSectionResult: 'Result',
+      capEmptyHint: 'Nothing captured yet. Set the conditions and press Capture, or run a timeline below.',
       exportCsv: 'Export CSV',
       exportJson: 'Export JSON',
       exportHint: 'Export the frames that pass the current filter',
@@ -2947,28 +2964,47 @@ window.__ModuleLoader__.load({
     .uart-search-input { flex: 0 1 260px; height: 24px; font-size: 11.5px; }
     .uart-search-count { font-size: 11px; color: var(--uart-text-2); font-variant-numeric: tabular-nums; }
     .uart-search-count.is-empty { color: var(--uart-error); }
-    .uart-capture-body { display: flex; flex-direction: column; gap: 10px; overflow: auto; min-width: 0; }
-    .uart-cap-card { flex: 1 1 auto; min-height: 0; width: 100%; gap: 10px; }
+    /* Capture page: three labelled sections (conditions / timeline / result) on one
+       card. Section titles are small labels, the action row is the only place a
+       button lives, and the result pane owns the remaining height. */
+    .uart-capture-body { display: flex; flex-direction: column; overflow: auto; min-width: 0; }
+    .uart-cap-card { flex: 1 1 auto; min-height: 0; width: 100%; padding: 16px; gap: 18px; }
+    .uart-cap-section { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+    .uart-cap-section + .uart-cap-section { padding-top: 16px; border-top: 1px solid var(--uart-border); }
+    /* The result pane owns whatever height is left, so the page never ends in a
+       half-filled card with dead space under it. */
+    .uart-cap-section:last-child { flex: 1 1 auto; min-height: 0; }
+    .uart-cap-section:last-child .uart-capture-output { flex: 1 1 auto; }
+    .uart-cap-section-title { margin: 0; font-size: 11px; font-weight: 600; letter-spacing: 0.02em; color: var(--uart-text-2); }
     .uart-cap-grid {
       display: grid; flex: none;
-      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-      gap: 8px 12px; align-items: end;
+      grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
+      gap: 10px 12px; align-items: end;
     }
-    .uart-cap-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-    .uart-cap-label { font-size: 10.5px; color: var(--uart-text-2); white-space: nowrap; }
+    .uart-cap-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+    .uart-cap-field.is-wide { grid-column: span 2; }
+    .uart-cap-label { font-size: 11px; color: var(--uart-text-2); white-space: nowrap; }
     .uart-cap-field .uart-input { width: 100%; min-width: 0; }
-    .uart-cap-action { justify-content: flex-end; }
-    .uart-cap-action .uart-button { width: 100%; white-space: nowrap; }
-    .uart-cap-timeline { display: flex; flex-direction: column; gap: 6px; flex: none; }
-    .uart-cap-timeline-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .uart-cap-timeline .uart-textarea { min-height: 92px; }
+    .uart-cap-actions { display: flex; justify-content: flex-end; gap: 8px; }
+    .uart-cap-actions .uart-button { min-width: 132px; }
+    .uart-cap-timeline-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .uart-cap-timeline-head .uart-hint { text-align: left; white-space: normal; }
+    .uart-cap-card .uart-textarea { min-height: 96px; }
     .uart-capture-output {
       margin: 0; padding: 10px 12px; min-height: 140px;
       flex: 1 1 auto; min-width: 0;
       border: 1px solid var(--uart-border); border-radius: 8px;
-      background: var(--uart-bg); color: var(--uart-text);
+      background: var(--uart-surface-2); color: var(--uart-text);
       font: 11.5px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       white-space: pre; overflow: auto;
+    }
+    /* Empty state: the pane explains itself instead of showing a blank rectangle. */
+    .uart-capture-output:empty::before {
+      content: attr(data-empty);
+      color: var(--uart-text-2);
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      font-size: 12px;
+      white-space: normal;
     }
     .uart-frame.is-hit { background: color-mix(in srgb, var(--uart-accent) 12%, transparent); }
     .uart-frame.is-current-hit { background: color-mix(in srgb, var(--uart-accent) 26%, transparent); outline: 1px solid color-mix(in srgb, var(--uart-accent) 55%, transparent); }
