@@ -51,7 +51,10 @@ impl Framer {
     /// Feed bytes; returns every complete frame produced by this chunk.
     pub fn push(&mut self, bytes: &[u8], idle_gap: bool) -> Vec<Vec<u8>> {
         match &self.framing {
-            Framing::Raw => vec![bytes.to_vec()],
+            // Raw passes each read straight through, but an idle tick carries no
+            // bytes — emitting a frame for it produced a stream of zero-length
+            // frames (blank rows in the panel and the dock preview).
+            Framing::Raw => if bytes.is_empty() { Vec::new() } else { vec![bytes.to_vec()] },
             Framing::Line => self.push_line(bytes),
             Framing::Delimiter(delim) => {
                 let delim = delim.clone();
@@ -232,6 +235,15 @@ impl IdleClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_skips_empty_reads() {
+        let mut framer = Framer::new(Framing::Raw);
+        // Idle ticks pass no bytes: they must not become frames.
+        assert!(framer.push(&[], true).is_empty());
+        assert_eq!(framer.push(b"AB", false), vec![b"AB".to_vec()]);
+        assert!(framer.push(&[], true).is_empty());
+    }
 
     fn line_frames(chunks: &[&str]) -> Vec<String> {
         let mut f = Framer::new(Framing::Line);

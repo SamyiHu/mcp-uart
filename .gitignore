@@ -9,3 +9,8 @@ rust/target/
 rust/.target/
 packages/
 dist-publish/
+# Chip-specific test profiles stay on this machine; only the demos ship.
+src/orchestrator/profiles/*.json
+!src/orchestrator/profiles/frame-demo.json
+!src/orchestrator/profiles/text-console.json
+profiles-custom/

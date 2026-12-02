@@ -1,6 +1,6 @@
 {
   "name": "mcp-uart",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Serial Port MCP Server for AI agents — structured tools, orchestrator_sequence orchestrator, Hub UI, profile-driven Orchestrator runner",
   "main": "bin/mcp-uart.mjs",
   "type": "module",

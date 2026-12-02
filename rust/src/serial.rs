@@ -264,6 +264,9 @@ impl SerialManager {
     /// state. Reading it here (instead of a value captured at open) means
     /// `reconfigure(encoding)` takes effect on the very next frame.
     fn record(&self, id: &str, bytes: &[u8], buffer_size: usize) {
+        // A zero-length frame carries no information; storing it only produces
+        // blank rows in the UI.
+        if bytes.is_empty() { return; }
         let encoding = self.inner.lock().unwrap()
             .get(id)
             .map(|c| c.config.encoding.clone())
@@ -475,6 +478,33 @@ mod tests {
     /// Exercise the REAL reconfigure() path (not just the helper) with a
     /// connection that has no physical port. This is exactly what
     /// `POST /api/config {encoding:"gbk"}` calls after a GBK device is open.
+    #[test]
+    fn empty_reads_are_not_recorded() {
+        // Regression: an idle raw-mode connection used to record a zero-length
+        // frame every tick, filling the panel and the dock preview with blanks.
+        let manager = SerialManager::new();
+        let id = "c-idle".to_string();
+        let conn = Conn {
+            config: SerialConfig::default(),
+            port: None,
+            opened_at: "2026-01-01T00:00:00.000Z".into(),
+            status: "open".into(),
+            message_count: 0,
+            last_activity: None,
+            messages: VecDeque::new(),
+            stop: Arc::new(AtomicBool::new(false)),
+            reader: None,
+        };
+        manager.inner.lock().unwrap().insert(id.clone(), conn);
+
+        manager.record(&id, &[], 1000);
+        manager.record(&id, &[], 1000);
+        assert_eq!(manager.messages(&id, None).len(), 0, "empty reads must not be stored");
+
+        manager.record(&id, b"AB", 1000);
+        assert_eq!(manager.messages(&id, None).len(), 1);
+    }
+
     #[test]
     fn reconfigure_encoding_redecodes_buffered_frames() {
         let manager = SerialManager::new();
