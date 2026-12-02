@@ -27,6 +27,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Desensitisation guard
+        run: node scripts/check-desensitized.mjs
+
       - name: Linux serial dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config

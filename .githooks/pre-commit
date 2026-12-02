@@ -1,0 +1,4 @@
+#!/bin/sh
+# Block a commit that would publish bench data, personal paths or credentials.
+# Installed by `npm run hooks:install` (sets core.hooksPath = .githooks).
+node scripts/check-desensitized.mjs --staged

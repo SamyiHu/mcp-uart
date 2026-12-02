@@ -110,10 +110,15 @@ Agent 一次工具往返是秒级，串口时序是毫秒级。时序计划交�
 ```bash
 npm run build      # TypeScript + 资源 + DSH 客户端打包
 npm run build:rust # 原生守护进程
-npm test           # Node 测试、UI 测试、工具对齐检查
+npm test           # 脱敏检查、Node 测试、UI 测试、工具对齐检查
 cargo test --manifest-path rust/Cargo.toml
 npm run pack:platform     # 打当前平台的 npm 包
 ```
+
+芯片相关的测试 profile 留在本机：仓库只跟踪 `frame-demo.json` 和
+`text-console.json`，`src/orchestrator/profiles/` 下的其它文件默认忽略。
+`npm run hooks:install` 会装一个提交前检查，发现芯片型号、个人绝对路径或密钥
+就拒绝提交；`npm run check:desensitized` 可手动跑同一项检查。
 
 ## 许可证
 

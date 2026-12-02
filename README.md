@@ -117,10 +117,16 @@ sees two copies of the same tools.
 ```bash
 npm run build      # TypeScript + assets + DSH client bundle
 npm run build:rust # native daemon
-npm test           # Node suite, UI suite, action-parity guard
+npm test           # desensitisation guard, Node suite, UI suite, parity checks
 cargo test --manifest-path rust/Cargo.toml
 npm run pack:platform     # build this platform's npm package
 ```
+
+Chip-specific test profiles stay on your machine: only `frame-demo.json` and
+`text-console.json` are tracked, everything else under
+`src/orchestrator/profiles/` is ignored. `npm run hooks:install` adds a
+pre-commit check that refuses commits containing a chip model, a personal path
+or a credential; `npm run check:desensitized` runs the same check by hand.
 
 ## License
 
