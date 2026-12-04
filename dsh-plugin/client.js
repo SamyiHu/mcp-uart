@@ -3550,6 +3550,11 @@ window.__ModuleLoader__.load({
             padding: '0 8px',
             borderRadius: '6px',
             cursor: 'pointer',
+            // The dock row can get very tight; keeping the label on one line and
+            // refusing to shrink is what stops 「展开」 collapsing into 展/开.
+            whiteSpace: 'nowrap',
+            flex: '0 0 auto',
+            lineHeight: '20px',
           },
         },
         children,
@@ -4333,6 +4338,10 @@ window.__ModuleLoader__.load({
               color: 'var(--dsw-alias-label-secondary)',
               fontSize: '11px',
               lineHeight: '18px',
+              // The status row is shared with other chips; never let this one
+              // grow taller than one line or push its neighbours.
+              flexWrap: 'nowrap',
+              overflow: 'hidden',
             },
           },
           // The serial mark, not a bare dot: the row must read as "serial" at a
