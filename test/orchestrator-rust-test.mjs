@@ -139,6 +139,73 @@ try {
     const { status } = await req(base, 'GET', '/api/orchestrator/nonexistent')
     assert(status === 404, `expected 404, got ${status}`)
   })
+
+  await check('serves index.html and static uart-ui.js', async () => {
+    const htmlRes = await fetch(`${base}/`)
+    const html = await htmlRes.text()
+    assert(htmlRes.status === 200 && html.includes('UART Hub'), `unexpected index.html: ${htmlRes.status}`)
+    const jsRes = await fetch(`${base}/static/uart-ui.js`)
+    const js = await jsRes.text()
+    assert(jsRes.status === 200 && js.includes('createUartUi'), `unexpected uart-ui.js: ${jsRes.status}`)
+  })
+
+  await check('blocks path traversal outside publicDir (403/404)', async () => {
+    const res = await fetch(`${base}/static/../../../package.json`)
+    assert(res.status === 403 || res.status === 404, `expected 403/404 on traversal, got ${res.status}`)
+    const text = await res.text()
+    assert(!text.includes('"mcp-uart"'), 'traversal must never leak package.json')
+  })
+
+  await check('serial operational routes enforce 400/409 when idle', async () => {
+    const noPath = await req(base, 'POST', '/api/connect', {})
+    assert(noPath.status === 400, `connect without path expected 400, got ${noPath.status}`)
+    for (const [p, body] of [
+      ['/api/write', { data: 'AT\r\n' }],
+      ['/api/config', { encoding: 'gbk' }],
+      ['/api/signals', { dtr: true }],
+      ['/api/timeline', { steps: [{ atMs: 0, mark: 'a' }] }],
+      ['/api/monitor/start', {}],
+      ['/api/monitor/stop', {}],
+    ]) {
+      const r = await req(base, 'POST', p, body)
+      assert(r.status === 409, `${p} expected 409 when disconnected, got ${r.status}`)
+    }
+    const disc = await req(base, 'POST', '/api/disconnect', {})
+    assert(disc.status === 200 && disc.payload.ok === true, 'idle disconnect ok')
+    const det = await req(base, 'POST', '/api/detach', {})
+    assert(det.status === 200 && det.payload.ok === true, 'idle detach ok')
+  })
+
+  await check('/api/ports, /api/status, /api/frames, and UTF-8 /api/history succeed when idle', async () => {
+    const ports = await req(base, 'GET', '/api/ports')
+    assert(ports.status === 200 && Array.isArray(ports.payload.ports), 'ports list ok')
+    const st = await req(base, 'GET', '/api/status')
+    assert(st.status === 200 && st.payload.ok === true && st.payload.activeConnectionId === null, 'status ok')
+    const fr = await req(base, 'GET', '/api/frames?limit=10')
+    assert(fr.status === 200 && Array.isArray(fr.payload.frames), 'frames ok')
+    const hist = await req(base, 'GET', `/api/history?limit=10&text=${encodeURIComponent('测试中文')}`)
+    assert(hist.status === 200 && hist.payload.ok === true && Array.isArray(hist.payload.frames), 'UTF-8 history query ok')
+  })
+
+  await check('/api/visualize writes a smoke HTML report', async () => {
+    const { mkdtempSync, readFileSync, rmSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const dir = mkdtempSync(join(tmpdir(), 'uartd-viz-'))
+    try {
+      const outPath = join(dir, 'smoke.html')
+      const r = await req(base, 'POST', '/api/visualize', {
+        kind: 'smoke',
+        title: 'Test Report',
+        outputPath: outPath,
+        result: { profile: 'frame-demo', passed: 1, failed: 0, report: 0, steps: [{ command: 'self_test', verdict: 'PASS', elapsedMs: 12 }] },
+      })
+      assert(r.status === 200 && r.payload.ok === true, `visualize failed: ${JSON.stringify(r)}`)
+      const html = readFileSync(outPath, 'utf8')
+      assert(html.includes('Test Report') && html.includes('PASS'), 'smoke html contains title and verdict')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 } finally {
   child.kill('SIGKILL')
   await new Promise((r) => setTimeout(r, 300))

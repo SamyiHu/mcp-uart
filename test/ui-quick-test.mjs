@@ -159,6 +159,68 @@ try {
     assert(counter.empty, `expected the no-match state, got "${counter.text}"`)
   })
 
+  await check('HEX filter actually filters the live tape', async () => {
+    const raw = await evaluate(`(() => {
+      const inputs = [...document.querySelectorAll('.uart-tape-head .uart-input')]
+      const hexInput = inputs[0]
+      const before = document.querySelectorAll('.uart-tape .uart-frame').length
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+      setter.call(hexInput, 'DEADBEEF')
+      hexInput.dispatchEvent(new Event('input', { bubbles: true }))
+      const filtered = document.querySelectorAll('.uart-tape .uart-frame').length
+      setter.call(hexInput, '')
+      hexInput.dispatchEvent(new Event('input', { bubbles: true }))
+      const restored = document.querySelectorAll('.uart-tape .uart-frame').length
+      return JSON.stringify({ before, filtered, restored })
+    })()`)
+    const info = JSON.parse(raw)
+    assert(info.before > 0, `expected frames before filtering, got ${info.before}`)
+    assert(info.filtered === 0, `HEX filter did not filter non-matching rows: ${JSON.stringify(info)}`)
+    assert(info.restored > 0, `clearing HEX filter did not restore rows: ${JSON.stringify(info)}`)
+  })
+
+  await check('clicking a frame opens the Frame Inspector with checksums', async () => {
+    const raw = await evaluate(`(() => {
+      const row = document.querySelector('.uart-tape .uart-frame')
+      if (!row) return JSON.stringify({ ok: false })
+      row.click()
+      const insp = document.querySelector('.uart-inspector')
+      const visible = insp && getComputedStyle(insp).display !== 'none'
+      const text = insp?.textContent ?? ''
+      row.click()
+      const closed = insp && getComputedStyle(insp).display === 'none'
+      return JSON.stringify({ ok: true, visible, hasCrc: text.includes('CRC16') && text.includes('Sum8'), closed })
+    })()`)
+    const info = JSON.parse(raw)
+    assert(info.ok && info.visible && info.hasCrc, `frame inspector failed: ${JSON.stringify(info)}`)
+    assert(info.closed, 'clicking the selected frame again should collapse inspector')
+  })
+
+  await check('composer HEX send mode validates input and counts bytes', async () => {
+    const raw = await evaluate(`(() => {
+      const hexBtn = document.querySelector('[data-send-mode="hex"]')
+      const textBtn = document.querySelector('[data-send-mode="text"]')
+      const area = document.querySelector('.uart-textarea')
+      const sendBtn = document.querySelector('.uart-send-btn')
+      const errEl = document.querySelector('.uart-send-error')
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+      hexBtn.click()
+      setter.call(area, 'AA 55 0')
+      area.dispatchEvent(new Event('input', { bubbles: true }))
+      const oddDisabled = sendBtn.disabled
+      const oddErr = errEl.textContent
+      setter.call(area, 'AA 55 01 0D')
+      area.dispatchEvent(new Event('input', { bubbles: true }))
+      const okEnabled = !sendBtn.disabled
+      const okLabel = sendBtn.textContent
+      textBtn.click()
+      return JSON.stringify({ oddDisabled, oddErr, okEnabled, okLabel })
+    })()`)
+    const info = JSON.parse(raw)
+    assert(info.oddDisabled && info.oddErr.length > 0, `odd hex should show validation error: ${JSON.stringify(info)}`)
+    assert(info.okEnabled && info.okLabel.includes('4 B'), `valid hex should enable send with 4 B: ${JSON.stringify(info)}`)
+  })
+
   await check('the capture tab runs a real capture', async () => {
     const opened = await evaluate(`(() => {
       const tab = document.querySelector('[data-tab="capture"]')
@@ -266,6 +328,49 @@ try {
     assert(info.titles.length === 3, `expected 3 sections, got ${info.titles.length}`)
     assert(info.actionInsideRow, 'the primary action must live in the action row')
     assert(info.hasEmptyHint, 'the result pane must carry an empty-state hint')
+  })
+
+  await check('rules, field dissector, auto-responder, reset macros, bookmarks, and plotter work', async () => {
+    const raw = await evaluate(`(() => {
+      document.querySelector('[data-tab="monitor"]')?.click()
+      const macroIds = [...document.querySelectorAll('[data-macro]')].map(b => b.getAttribute('data-macro'))
+      const macrosEnabled = [...document.querySelectorAll('[data-macro]')].every(b => !b.disabled)
+
+      // Open rules & field dissector drawer and add one rule + one field
+      document.querySelector('[data-action="toggle-rules"]')?.click()
+      const inputs = [...document.querySelectorAll('.uart-drawer .uart-drawer-form .uart-input')]
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+      if (inputs[0]) { setter.call(inputs[0], 'PING'); inputs[0].dispatchEvent(new Event('input', { bubbles: true })) }
+      document.querySelector('[data-action="add-rule"]')?.click()
+      const ruleHitRows = document.querySelectorAll('.uart-frame.is-rule-red').length
+
+      // Open auto-responder drawer and add a rule
+      document.querySelector('[data-action="toggle-responder"]')?.click()
+      const rInputs = [...document.querySelectorAll('.uart-drawer .uart-drawer-form .uart-input')]
+      if (rInputs[0]) { setter.call(rInputs[0], 'HELLO'); rInputs[0].dispatchEvent(new Event('input', { bubbles: true })) }
+      if (rInputs[1]) { setter.call(rInputs[1], 'OK'); rInputs[1].dispatchEvent(new Event('input', { bubbles: true })) }
+      document.querySelector('[data-action="add-responder"]')?.click()
+      const respItems = document.querySelectorAll('.uart-drawer .uart-drawer-item').length
+      document.querySelector('[data-action="toggle-responder"]')?.click()
+
+      // Insert a timeline mark
+      window.prompt = () => 'Test checkpoint'
+      document.querySelector('[data-action="add-mark"]')?.click()
+      const markCount = document.querySelectorAll('.uart-mark-row').length
+
+      // Switch to Plotter tab
+      document.querySelector('[data-tab="plotter"]')?.click()
+      const hasPlotCanvas = !!document.querySelector('.uart-plot-canvas')
+      const plotVisible = getComputedStyle(document.querySelector('.uart-plotter-body')).display !== 'none'
+
+      return JSON.stringify({ macroIds, macrosEnabled, ruleHitRows, respItems, markCount, hasPlotCanvas, plotVisible })
+    })()`)
+    const info = JSON.parse(raw)
+    assert(info.macroIds.length === 4 && info.macrosEnabled, `expected 4 enabled reset macros: ${JSON.stringify(info)}`)
+    assert(info.ruleHitRows > 0, `highlight rule did not match PING rows: ${JSON.stringify(info)}`)
+    assert(info.respItems >= 1, `auto-responder rule was not added: ${JSON.stringify(info)}`)
+    assert(info.markCount >= 1, `timeline mark was not inserted: ${JSON.stringify(info)}`)
+    assert(info.hasPlotCanvas && info.plotVisible, `plotter tab failed to render: ${JSON.stringify(info)}`)
   })
 
   ws.close()

@@ -37,20 +37,18 @@ jobs:
       - name: Rust tests
         run: cargo test --manifest-path rust/Cargo.toml
 
-      - name: Node dependencies
-        run: npm ci --ignore-scripts
+      - name: Build the native daemon
+        run: npm run build:rust
 
-      - name: Build
+      - name: Build assets and DSH client
         run: npm run build
 
-      - name: Node + Rust suite
+      - name: Integration, UI, parity & i18n tests
         run: npm test
         env:
           # The UI test skips itself when Chrome is not installed.
           CHROME_PATH: ${{ runner.os == 'Linux' && '/usr/bin/google-chrome' || '' }}
-
-      - name: Build the native daemon
-        run: npm run build:rust
+          UARTD_BIN: ${{ runner.os == 'Windows' && 'rust/target/release/uartd.exe' || 'rust/target/release/uartd' }}
 
   binaries:
     strategy:

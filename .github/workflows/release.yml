@@ -115,7 +115,7 @@ jobs:
           node-version: '22'
 
       - name: Build host package
-        run: npm ci --ignore-scripts && npm run build
+        run: npm run build
 
       - uses: actions/download-artifact@v4
         with:

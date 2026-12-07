@@ -107,7 +107,15 @@ impl MonitorRegistry {
         }))
     }
 
-    pub fn is_running(&self, connection_id: &str) -> bool {
-        self.entries.lock().unwrap().contains_key(connection_id)
+    pub fn status(&self, connection_id: &str) -> Option<Value> {
+        let guard = self.entries.lock().unwrap();
+        guard.get(connection_id).map(|entry| {
+            json!({
+                "active": true,
+                "logPath": entry.log_path,
+                "messageCount": entry.count.load(Ordering::Relaxed),
+                "durationMs": entry.started.elapsed().as_millis() as u64,
+            })
+        })
     }
 }

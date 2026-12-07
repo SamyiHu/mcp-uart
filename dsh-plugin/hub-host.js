@@ -1,66 +1,62 @@
 /**
  * Hub lifecycle for the DSH Host plugin.
  *
- * The panel and the agent tools both talk to one local Hub. In DSH we own that
- * Hub: `dist/hub.js` (the same entry `npx mcp-uart-hub` runs) is started as a
- * child process and stopped with the plugin.
- *
- * Why a child process and not an in-process import: the Hub loads
- * `@serialport/bindings-cpp`. Those bindings are NAPI-8 (ABI-stable), but a
- * load failure inside the host process would take the whole plugin down with
- * it — panel included. A child isolates that: a Hub crash leaves the plugin
- * alive and able to explain what happened.
+ * The panel and the agent tools both talk to one local native Rust daemon
+ * (`uartd hub`), started as a child process on activation and stopped with
+ * the plugin. Running as a child isolates serial I/O and OS handles from the
+ * host process.
  */
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { resolveUartd } from '../scripts/ensure-uartd.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(HERE, '..')
-const NODE_HUB_ENTRY = join(REPO_ROOT, 'dist', 'hub.js')
-const RUST_HUB_ENTRY = join(REPO_ROOT, 'rust', 'target', 'release', 'uartd.exe')
-const RUST_HUB_ENTRY_ALT = 'E:\\cargo-target\\uartd\\release\\uartd.exe'
+const BIN_SUFFIX = process.platform === 'win32' ? '.exe' : ''
+const PLATFORM_KEY = `${process.platform}-${process.arch}`
 
-/** Pick the Rust daemon when present, otherwise the Node Hub. */
-function hubEntry() {
-  if (existsSync(RUST_HUB_ENTRY)) return { executable: RUST_HUB_ENTRY, rust: true }
-  if (existsSync(RUST_HUB_ENTRY_ALT)) return { executable: RUST_HUB_ENTRY_ALT, rust: true }
-  return { executable: NODE_HUB_ENTRY, rust: false }
+/** Resolve the native Rust `uartd` daemon binary. */
+function hubExecutable() {
+  const candidates = [
+    process.env.UARTD_BIN,
+    join(REPO_ROOT, 'bin', PLATFORM_KEY, `uartd${BIN_SUFFIX}`),
+    join(REPO_ROOT, 'rust', 'target', 'release', `uartd${BIN_SUFFIX}`),
+    join(REPO_ROOT, 'rust', '.target', 'release', `uartd${BIN_SUFFIX}`),
+  ]
+  for (const candidate of candidates) {
+    if (candidate && existsSync(candidate)) return candidate
+  }
+  return resolveUartd()
 }
 
 /** How long to wait for the child to print HUB_URL= before giving up. */
 const READY_TIMEOUT_MS = 15000
 
 /**
- * Start `dist/hub.js` and resolve once it reports its URL.
+ * Start `uartd hub` and resolve once it reports its URL.
  *
  * @param {object} options
- * @param {string} [options.nodePath]  override the Node executable
  * @param {number} [options.port]      preferred port (default 8787)
  * @param {number} [options.portSpan]  fallback span (default 30)
  * @returns {Promise<{ url: string, port: number, pid: number, dispose: () => Promise<void> }>}
  */
 export async function startHub(options = {}) {
-  const { executable, rust } = hubEntry()
+  const executable = hubExecutable()
   if (!existsSync(executable)) {
-    throw new Error(`UART Hub entry not found at ${executable}; run "npm run build" first`)
+    throw new Error(`uartd binary not found at ${executable}; run "npm run build:rust" first`)
   }
 
-  const nodePath = typeof options.nodePath === 'string' && options.nodePath.length > 0
-    ? options.nodePath
-    : process.execPath
-  // The Rust daemon is a native exe; args differ from the Node entry.
   const port = String(options.port ?? 8787)
   const span = String(options.portSpan ?? 30)
   const env = { ...process.env }
-  if (!rust && /DeepSeek Harness\.exe$/i.test(nodePath)) env.ELECTRON_RUN_AS_NODE = '1'
 
-  const child = rust
-    ? spawn(executable, ['hub', '--host', '127.0.0.1', '--port', port, '--port-span', span],
-        { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] })
-    : spawn(nodePath, [executable, '--port', port, '--port-span', span],
-        { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn(
+    executable,
+    ['hub', '--host', '127.0.0.1', '--port', port, '--port-span', span],
+    { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] },
+  )
 
   // Keep draining stderr after startup: if nobody reads it the OS pipe buffer
   // fills at 64 KB and the child blocks on its next write.

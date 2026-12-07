@@ -11,8 +11,7 @@ every byte while the agent does it.
 - **DSH plugin** — a serial panel, floating orb and status strip inside DeepSeek Harness
 - **HTTP hub** — the same session over HTTP/SSE, so the panel and the agent share one port
 
-The runtime is a native Rust daemon (`uartd`); the Node sources stay for the
-HTTP API and as a fallback.
+The runtime is a native Rust daemon (`uartd`) with zero Node runtime dependencies.
 
 ## Install
 
@@ -29,7 +28,7 @@ nothing is compiled on install.
 | Linux x64 / arm64 (static) | `mcp-uart-uartd-linux-*` |
 | macOS Intel / Apple silicon | `mcp-uart-uartd-darwin-*` |
 
-From source: `npm install && npm run build && npm run build:rust`.
+From source: `npm run build && npm run build:rust`.
 
 Linux needs serial permission: `sudo usermod -aG dialout $USER`, then log in again.
 
@@ -115,10 +114,10 @@ sees two copies of the same tools.
 ## Development
 
 ```bash
-npm run build      # TypeScript + assets + DSH client bundle
+npm run build      # copy static assets + build DSH client bundle
 npm run build:rust # native daemon
-npm test           # desensitisation guard, Node suite, UI suite, parity checks
-cargo test --manifest-path rust/Cargo.toml
+npm test           # desensitisation guard, Rust Hub tests, UI suite, parity & i18n checks
+npm run test:rust  # Rust unit tests
 npm run pack:platform     # build this platform's npm package
 ```
 

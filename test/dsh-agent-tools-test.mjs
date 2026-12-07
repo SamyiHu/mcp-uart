@@ -108,6 +108,35 @@ await check('the hub address may be a plain string, not only an accessor', async
   await new Promise((resolve) => server.close(resolve))
 })
 
+await check('orchestrator smoke unwraps the Hub result envelope', async () => {
+  const { createServer } = await import('node:http')
+  const server = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({
+      ok: true,
+      result: {
+        profile: 'frame-demo',
+        passed: 2,
+        failed: 1,
+        report: 0,
+        elapsedMs: 320,
+        steps: [
+          { command: 'self_test', title: 'Self test', verdict: 'PASS', elapsedMs: 100 },
+          { command: 'device_id', title: 'Device ID', verdict: 'PASS', elapsedMs: 90 },
+          { command: 'read_value', title: 'Read value', verdict: 'FAIL', elapsedMs: 130, failedChecks: ['status=0x01'] },
+        ],
+      },
+    }))
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const url = `http://127.0.0.1:${server.address().port}`
+  const result = await createAgentTools(url).find((t) => t.name === 'uart_orchestrator').execute({ action: 'smoke' })
+  assert(result.text.includes('PASS 2 · FAIL 1 · REPORT 0 (320ms)'), `unexpected smoke summary: ${result.text}`)
+  assert(result.text.includes('[FAIL] read_value'), `missing step line: ${result.text}`)
+  assert(result.text.includes('status=0x01'), `missing failedChecks detail: ${result.text}`)
+  await new Promise((resolve) => server.close(resolve))
+})
+
 await check('bundle mounts one row, embeds the tools, and has no MCP row', async () => {
   const patch = await readFile(join(root, 'dsh-plugin', 'cordis.patch.yml'), 'utf8')
   const host = await readFile(join(root, 'dsh-plugin', 'index.js'), 'utf8')
@@ -134,9 +163,9 @@ await check('tools row yields to MCP when both are present', async () => {
   assert(/state\.mode = 'mcp'/.test(source), 'tools row must record the MCP-wins mode')
 })
 
-await check('hub-host spawns dist/hub.js and drains stderr', async () => {
+await check('hub-host spawns uartd hub and drains stderr', async () => {
   const source = await readFile(join(root, 'dsh-plugin', 'hub-host.js'), 'utf8')
-  assert(source.includes("'dist', 'hub.js'"), 'hub-host must point at dist/hub.js')
+  assert(source.includes('resolveUartd') && source.includes("'hub'"), 'hub-host must resolve and spawn uartd hub')
   assert(source.includes('HUB_URL='), 'hub-host must parse the HUB_URL marker')
   assert(source.includes('keepDraining'), 'hub-host must keep draining stderr')
 })

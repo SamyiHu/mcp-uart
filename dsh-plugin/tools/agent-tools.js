@@ -438,13 +438,18 @@ export function createAgentTools(hubUrl) {
         }
         case 'smoke': {
           const data = await callHub(url, 'api/orchestrator/smoke', { method: 'POST', body: { includeLowPower: args.includeLowPower === true }, timeoutMs: 300000 })
-          const steps = Array.isArray(data.steps) ? data.steps : []
-          const head = `PASS ${data.pass ?? 0} · FAIL ${data.fail ?? 0} · REPORT ${data.report ?? 0} (${data.elapsedMs ?? 0}ms)`
-          const body = steps.map((s) => `[${s.verdict}] ${s.command} — ${s.title ?? ''} (${s.elapsedMs ?? 0}ms)`).join('\n')
-          const failed = steps.filter((s) => s.verdict === 'FAIL')
-          const detail = failed.length === 0
+          const res = data.result ?? data
+          const steps = Array.isArray(res.steps) ? res.steps : []
+          const passed = res.passed ?? res.pass ?? 0
+          const failed = res.failed ?? res.fail ?? 0
+          const report = res.report ?? 0
+          const elapsedMs = Math.round(res.elapsedMs ?? 0)
+          const head = `PASS ${passed} · FAIL ${failed} · REPORT ${report} (${elapsedMs}ms)`
+          const body = steps.map((s) => `[${s.verdict}] ${s.command} — ${s.title ?? ''} (${Math.round(s.elapsedMs ?? 0)}ms)`).join('\n')
+          const failedSteps = steps.filter((s) => s.verdict === 'FAIL' || s.verdict === 'TIMEOUT')
+          const detail = failedSteps.length === 0
             ? ''
-            : '\n\n' + failed.map((s) => `${s.command}: ${(s.failedChecks ?? []).join('; ')}`).join('\n')
+            : '\n\n' + failedSteps.map((s) => `${s.command}: ${(s.failedChecks ?? []).join('; ') || s.verdict}`).join('\n')
           return text(`${head}\n${body}${detail}`)
         }
         case 'status': {

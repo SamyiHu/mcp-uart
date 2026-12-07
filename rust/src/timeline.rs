@@ -158,7 +158,7 @@ pub fn run(manager: &Arc<SerialManager>, id: &str, params: &Value) -> Result<Val
             let until_text = wait.get("untilText").and_then(|v| v.as_str()).map(|s| s.to_string());
             let want_frames = wait.get("frames").and_then(|v| v.as_u64());
             let want_bytes = wait.get("bytes").and_then(|v| v.as_u64());
-            let mut matched = false;
+            let mut matched;
             loop {
                 {
                     let all = frames.lock().unwrap();

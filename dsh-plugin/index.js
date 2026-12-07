@@ -335,7 +335,7 @@ export function apply(ctx, config) {
         json(response, 503, {
           ok: false,
           error: state.error ?? 'UART hub is not running',
-          hint: 'Run "npm run build" so dist/hub.js exists, or set config.externalHub to attach to a Hub you started.',
+          hint: 'Ensure the native uartd binary is present (run "npm run build:rust"), or set config.externalHub to attach to an existing Hub.',
         })
         return
       }

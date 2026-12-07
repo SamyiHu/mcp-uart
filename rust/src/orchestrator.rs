@@ -18,7 +18,7 @@ use crate::serial::SerialManager;
 pub enum OrchestratorEvent {
     SmokeStart { profile: String, total: usize },
     SmokeStep { index: usize, total: usize, step: OrchestratorRunResult },
-    SmokeDone { pass: usize, fail: usize, report: usize, elapsed_ms: u64 },
+    SmokeDone { profile: String, pass: usize, fail: usize, report: usize, elapsed_ms: u64 },
 }
 
 /// Manager for one Hub: profiles + attached sessions.
@@ -80,22 +80,39 @@ impl OrchestratorManager {
     /// Status shape matches Node `status()` in orchestrator-backend.ts.
     pub fn status(&self, connection_id: Option<String>) -> Value {
         let sessions = self.sessions.lock().unwrap();
-        let s = connection_id.as_ref().and_then(|id| sessions.get(id));
+        let s = connection_id
+            .as_ref()
+            .and_then(|id| sessions.get(id))
+            .or_else(|| sessions.values().next());
         match s {
             None => json!({
                 "connected": false,
                 "profile": null,
+                "chip": null,
                 "connectionId": null,
                 "port": null,
                 "baudRate": null,
+                "stats": null,
                 "busy": self.busy(),
             }),
             Some(session) => {
                 let p = session.profile();
+                let cid = session.connection_id();
+                let (frames_parsed, noise_bytes, frames_sent, raw_bytes_sent) = session.stats();
+                let conn_info = self.serial.list_connections().into_iter().find(|c| c.id == cid);
                 json!({
                     "connected": true,
                     "profile": p.name,
-                    "connectionId": session.connection_id(),
+                    "chip": p.chip,
+                    "connectionId": cid,
+                    "port": conn_info.as_ref().map(|c| c.config.path.clone()),
+                    "baudRate": conn_info.as_ref().map(|c| c.config.baud_rate),
+                    "stats": {
+                        "framesParsed": frames_parsed,
+                        "framesSent": frames_sent,
+                        "rawBytesSent": raw_bytes_sent,
+                        "noiseBytes": noise_bytes,
+                    },
                     "busy": self.busy(),
                 })
             }
@@ -167,9 +184,10 @@ impl OrchestratorManager {
         include_low_power: bool,
         on_event: &dyn Fn(OrchestratorEvent),
     ) -> Result<Value, String> {
-        if self.busy() { return Err("A smoke run is already in progress".into()); }
         let session = self.require_session(connection_id)?;
-        self.busy.store(true, Ordering::Relaxed);
+        if self.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return Err("A smoke run is already in progress".into());
+        }
         let started = Instant::now();
         let result = (|| -> Result<Value, String> {
             let p = session.profile();
@@ -190,7 +208,8 @@ impl OrchestratorManager {
             let pass = steps.iter().filter(|s| s.verdict == "PASS").count();
             let fail = steps.iter().filter(|s| s.verdict == "FAIL" || s.verdict == "TIMEOUT").count();
             let report = steps.len() - pass - fail;
-            on_event(OrchestratorEvent::SmokeDone { pass, fail, report, elapsed_ms: started.elapsed().as_millis() as u64 });
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            on_event(OrchestratorEvent::SmokeDone { profile: p.name.clone(), pass, fail, report, elapsed_ms });
 
             Ok(json!({
                 "profile": p.name,
@@ -199,9 +218,10 @@ impl OrchestratorManager {
                 "failed": fail,
                 "report": report,
                 "allPassed": fail == 0 && pass > 0,
+                "elapsedMs": elapsed_ms,
             }))
         })();
-        self.busy.store(false, Ordering::Relaxed);
+        self.busy.store(false, Ordering::Release);
         result
     }
 
@@ -215,11 +235,12 @@ impl OrchestratorManager {
         actions: &[Value],
         options: &Value,
     ) -> Result<Value, String> {
-        if self.busy() { return Err("A smoke run is already in progress".into()); }
         let session = self.require_session(connection_id)?;
-        self.busy.store(true, Ordering::Relaxed);
+        if self.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return Err("A smoke run is already in progress".into());
+        }
         let result = crate::orchestrator_sequence::run_sequence(&session, actions, options);
-        self.busy.store(false, Ordering::Relaxed);
+        self.busy.store(false, Ordering::Release);
         result
     }
 

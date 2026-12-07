@@ -49,19 +49,39 @@ enum Command {
     Stdio,
 }
 
+fn resolve_profiles_dir() -> std::path::PathBuf {
+    for key in ["UART_ORCHESTRATOR_PROFILES", "UART_Orchestrator_PROFILES"] {
+        if let Some(val) = std::env::var_os(key) {
+            let p = std::path::PathBuf::from(val);
+            if p.is_dir() { return p; }
+        }
+    }
+    let mut candidates = vec![
+        std::path::PathBuf::from("dist/orchestrator/profiles"),
+        std::path::PathBuf::from("src/orchestrator/profiles"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("orchestrator/profiles"));
+            candidates.push(dir.join("../../dist/orchestrator/profiles"));
+            candidates.push(dir.join("../../src/orchestrator/profiles"));
+        }
+    }
+    candidates.push(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..").join("src").join("orchestrator").join("profiles"),
+    );
+    candidates.into_iter().find(|p| p.is_dir()).unwrap_or_else(|| {
+        std::path::PathBuf::from("dist/orchestrator/profiles")
+    })
+}
+
 fn main() {
     let cli = Cli::parse();
     match cli.command {
         Command::Hub { host, port, port_span } => {
             let manager = SerialManager::new();
-            // Profile directory: env override, else the repo's src/orchestrator/profiles
-            // relative to this source tree (CARGO_MANIFEST_DIR at compile time).
-            let profiles_dir = std::env::var_os("UART_Orchestrator_PROFILES")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| {
-                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("..").join("src").join("orchestrator").join("profiles")
-                });
+            let profiles_dir = resolve_profiles_dir();
             let state = hub::HubState::new(manager, &profiles_dir);
             let mut last = None;
             for candidate in port..=port.saturating_add(port_span) {

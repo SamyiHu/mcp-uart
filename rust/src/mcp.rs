@@ -9,10 +9,7 @@
 //! a line-oriented loop.
 
 use std::io::{BufRead, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
-use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 

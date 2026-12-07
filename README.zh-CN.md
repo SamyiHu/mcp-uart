@@ -10,7 +10,7 @@
 - **DSH 插件**：在 DeepSeek Harness 里有串口面板、悬浮球和底栏状态条
 - **HTTP Hub**：同一串口会话走 HTTP/SSE，面板和 Agent 共用一条连接
 
-运行时是原生 Rust 守护进程 `uartd`；Node 源码保留，负责 HTTP API 并作为回退。
+运行时是原生 Rust 守护进程 `uartd`，无任何 Node 第三方运行依赖。
 
 ## 安装
 
@@ -26,7 +26,7 @@ npm install -g mcp-uart
 | Linux x64 / arm64（静态） | `mcp-uart-uartd-linux-*` |
 | macOS Intel / Apple Silicon | `mcp-uart-uartd-darwin-*` |
 
-从源码安装：`npm install && npm run build && npm run build:rust`。
+从源码安装：`npm run build && npm run build:rust`。
 
 Linux 需要串口权限：`sudo usermod -aG dialout $USER`，重新登录后生效。
 
@@ -108,10 +108,10 @@ Agent 一次工具往返是秒级，串口时序是毫秒级。时序计划交�
 ## 开发
 
 ```bash
-npm run build      # TypeScript + 资源 + DSH 客户端打包
+npm run build      # 拷贝静态资源 + 打包 DSH 客户端
 npm run build:rust # 原生守护进程
-npm test           # 脱敏检查、Node 测试、UI 测试、工具对齐检查
-cargo test --manifest-path rust/Cargo.toml
+npm test           # 脱敏检查、Rust Hub 契约测试、UI 测试、工具对齐与双语检查
+npm run test:rust  # Rust 单元测试
 npm run pack:platform     # 打当前平台的 npm 包
 ```
 

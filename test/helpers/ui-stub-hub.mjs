@@ -129,6 +129,15 @@ createServer(async (req, res) => {
       pushFrame('tx', String(body.data ?? ''))
       return json(res, 200, { ok: true, bytesWritten: Buffer.byteLength(String(body.data ?? '')), raw: '' })
     }
+    if (path === '/api/monitor/start') {
+      return json(res, 200, { ok: true, logPath: 'serial_stub.log' })
+    }
+    if (path === '/api/monitor/stop') {
+      return json(res, 200, { ok: true, result: { logPath: 'serial_stub.log', messageCount: frames.length, durationMs: 120 } })
+    }
+    if (path === '/api/visualize') {
+      return json(res, 200, { ok: true, htmlPath: 'timeline_stub.html' })
+    }
     if (path === '/api/capture') {
       const body = await readBody(req)
       const want = Number(body?.stop?.frames ?? 1) || 1

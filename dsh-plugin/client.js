@@ -68,11 +68,48 @@ window.__ModuleLoader__.load({
         /** Mirror whatever connection the Hub is running, whoever opened it (the
          *  Agent included). Cleared when the operator explicitly stops monitoring. */
         autoAttach: true,
-        railWidth: 248,
-        asciiWidth: 210,
+        railWidth: 236,
+        asciiWidth: 220,
         sendText: '',
+        sendMode: 'text',
         lineEnding: '\r\n',
-        /** Saved one-click commands: [{ label, text }]. Persisted with the prefs. */
+        showDelta: false,
+        selectedSeq: null,
+        activePort: '',
+        activeBaud: 0,
+        recording: false,
+        recordPath: '',
+        unseenWhilePaused: 0,
+        /** Open tool drawer inside Monitor: null | 'rules' | 'responder' */
+        drawer: null,
+        /** Bookmarks keyed by frame seq: { [seq]: note }. */
+        bookmarks: {},
+        /** Highlight / mute rules for live frames. */
+        rules: [
+          { id: 'r-err', enabled: true, pattern: 'ERR|FAIL|FAULT|ASSERT', mode: 'regex', action: 'red' },
+          { id: 'r-warn', enabled: true, pattern: 'WARN|TIMEOUT', mode: 'regex', action: 'amber' },
+        ],
+        /** Binary frame field dissectors shown in the Frame Inspector. */
+        fields: [],
+        /** Auto-responder rules: trigger delayed TX when RX matches. */
+        responder: { enabled: false, rules: [], timers: new Set() },
+        /** Real-time Serial Plotter state. */
+        plotter: {
+          paused: false,
+          window: 200,
+          regex: '',
+          channels: new Map(), // name -> { color, hidden, points: [{ t, v }] }
+          samples: 0,
+          hoverX: null,
+          raf: 0,
+        },
+        /** Running state for DTR/RTS reset/bootloader macros. */
+        macroRunning: false,
+        /** Sent command history for Up/Down recall in the composer. */
+        cmdHistory: [],
+        cmdHistIdx: -1,
+        cmdDraft: '',
+        /** Saved one-click commands: [{ label, text, mode }]. Persisted with the prefs. */
         quick: [],
         /** Repeat-send state: interval timer handle plus its counters. */
         auto: { on: false, timer: 0, intervalMs: 500, count: 0, sent: 0 },
@@ -137,6 +174,244 @@ window.__ModuleLoader__.load({
         return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`
       }
       const prettyHex = (raw) => String(raw ?? '').toUpperCase().replace(/(.{2})/g, '$1 ').trim()
+      const hexBytesOf = (raw) => {
+        const clean = String(raw ?? '').replace(/\s+/g, '')
+        if (clean.length === 0 || clean.length % 2 !== 0 || !/^[0-9A-Fa-f]+$/.test(clean)) return null
+        const out = new Uint8Array(clean.length / 2)
+        for (let i = 0; i < out.length; i += 1) out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16)
+        return out
+      }
+      /** Live protocol checksums for the Frame Inspector (Sum8, XOR8, Modbus CRC-16). */
+      const checksumsOf = (raw) => {
+        const bytes = hexBytesOf(raw)
+        if (!bytes || bytes.length === 0) return null
+        let sum = 0
+        let xor = 0
+        let crc = 0xffff
+        for (const b of bytes) {
+          sum = (sum + b) & 0xff
+          xor ^= b
+          crc ^= b
+          for (let bit = 0; bit < 8; bit += 1) {
+            crc = (crc & 1) ? ((crc >>> 1) ^ 0xa001) : (crc >>> 1)
+          }
+        }
+        const h2 = (v) => v.toString(16).toUpperCase().padStart(2, '0')
+        const crcLo = h2(crc & 0xff)
+        const crcHi = h2((crc >>> 8) & 0xff)
+        return { sum8: h2(sum), xor8: h2(xor), crc16: `${crcLo} ${crcHi}` }
+      }
+      const fmtDelta = (deltaMs) => {
+        if (!Number.isFinite(deltaMs) || deltaMs < 0) return '—'
+        if (deltaMs < 1000) return `+${Math.round(deltaMs)}ms`
+        if (deltaMs < 60000) return `+${(deltaMs / 1000).toFixed(2)}s`
+        return `+${Math.round(deltaMs / 1000)}s`
+      }
+
+      // ── plotter / rules / dissector / responder / macros pure helpers ─────────
+      const PLOT_PALETTE = ['#2563eb', '#059669', '#d97706', '#dc2626', '#7c3aed', '#0891b2', '#db2777', '#4f46e5']
+
+      /** Extract named numeric channels from a decoded line (KEY=VAL, KEY:VAL, CSV, or custom regex). */
+      function parsePlotValues(text, customRegex) {
+        const clean = String(text ?? '').trim()
+        if (!clean) return null
+        const pairs = []
+        if (customRegex && customRegex.trim().length > 0) {
+          try {
+            const re = new RegExp(customRegex.trim(), 'g')
+            let m
+            let idx = 0
+            while ((m = re.exec(clean)) !== null) {
+              const rawVal = m[2] ?? m[1] ?? m[0]
+              const num = Number(rawVal)
+              if (Number.isFinite(num)) {
+                const name = m[2] !== undefined ? String(m[1]) : `ch${idx}`
+                pairs.push([name, num])
+                idx += 1
+              }
+              if (m.index === re.lastIndex) re.lastIndex += 1
+            }
+            return pairs.length > 0 ? pairs : null
+          } catch {
+            return null
+          }
+        }
+        // 1. Named key=value / key:value (e.g. TEMP=27.4C VDD=3.30V or ch0:12.5); skip semver/IP like 2.0.1
+        const kvRe = /\b([A-Za-z_][A-Za-z0-9_.-]{0,19})\s*[:=]\s*([-+]?\d+(?:\.\d+)?)(?![.\d])/g
+        let match
+        while ((match = kvRe.exec(clean)) !== null) {
+          const num = Number(match[2])
+          if (Number.isFinite(num)) pairs.push([match[1], num])
+        }
+        if (pairs.length > 0) return pairs
+        // 2. Pure CSV / whitespace numeric rows (e.g. "27.4, 3.30, 1024")
+        if (/^[-+]?\d+(?:\.\d+)?(?:[\s,;]+[-+]?\d+(?:\.\d+)?)*$/.test(clean)) {
+          const nums = clean.split(/[\s,;]+/).map(Number).filter(Number.isFinite)
+          if (nums.length > 0 && nums.length <= 8) return nums.map((v, i) => [`ch${i}`, v])
+        }
+        return null
+      }
+
+      /** Match first enabled rule against a frame; returns rule action ('red'|'amber'|'green'|'blue'|'mute') or null. */
+      function matchFrameRule(frame) {
+        if (frame._mark) return null
+        const txt = frameText(frame)
+        const raw = String(frame.raw ?? '').toUpperCase()
+        for (const rule of state.rules) {
+          if (!rule.enabled || !rule.pattern) continue
+          if (rule.mode === 'hex') {
+            const needle = rule.pattern.replace(/\s+/g, '').toUpperCase()
+            if (needle && raw.includes(needle)) return rule.action
+          } else if (rule.mode === 'text') {
+            if (txt.includes(rule.pattern)) return rule.action
+          } else {
+            try {
+              if (new RegExp(rule.pattern, 'i').test(txt)) return rule.action
+            } catch { /* invalid regex ignored */ }
+          }
+        }
+        return null
+      }
+
+      /** Decode user-defined binary fields for a frame in the Frame Inspector. */
+      function decodeFrameFields(frame) {
+        if (!Array.isArray(state.fields) || state.fields.length === 0) return []
+        const bytes = hexBytesOf(frame.raw)
+        if (!bytes || bytes.length === 0) return []
+        const rawUpper = String(frame.raw ?? '').toUpperCase()
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+        const out = []
+        for (const f of state.fields) {
+          if (!f.name) continue
+          const hdr = String(f.headerHex ?? '').replace(/\s+/g, '').toUpperCase()
+          if (hdr && !rawUpper.startsWith(hdr)) continue
+          const off = Number(f.offset)
+          if (!Number.isInteger(off) || off < 0) continue
+          let val = null
+          try {
+            switch (f.type) {
+              case 'u8': if (off + 1 <= bytes.length) val = view.getUint8(off); break
+              case 'i8': if (off + 1 <= bytes.length) val = view.getInt8(off); break
+              case 'u16le': if (off + 2 <= bytes.length) val = view.getUint16(off, true); break
+              case 'u16be': if (off + 2 <= bytes.length) val = view.getUint16(off, false); break
+              case 'i16le': if (off + 2 <= bytes.length) val = view.getInt16(off, true); break
+              case 'i16be': if (off + 2 <= bytes.length) val = view.getInt16(off, false); break
+              case 'u32le': if (off + 4 <= bytes.length) val = view.getUint32(off, true); break
+              case 'u32be': if (off + 4 <= bytes.length) val = view.getUint32(off, false); break
+              case 'f32le': if (off + 4 <= bytes.length) val = view.getFloat32(off, true); break
+              case 'hex': if (off + 1 <= bytes.length) val = '0x' + bytes[off].toString(16).toUpperCase().padStart(2, '0'); break
+              default: break
+            }
+          } catch { val = null }
+          if (val === null) continue
+          if (typeof val === 'number') {
+            const scale = Number(f.scale)
+            const scaled = Number.isFinite(scale) && scale !== 0 ? val * scale : val
+            const pretty = Number.isInteger(scaled) ? String(scaled) : Number(scaled.toFixed(4)).toString()
+            out.push({ name: f.name, value: f.unit ? `${pretty} ${f.unit}` : pretty })
+          } else {
+            out.push({ name: f.name, value: String(val) })
+          }
+        }
+        return out
+      }
+
+      /** Expand {CRC16} / {SUM8} / {XOR8} placeholders in a HEX auto-reply template. */
+      function expandResponderHex(template) {
+        const trimmed = String(template ?? '').trim()
+        const tokenMatch = trimmed.match(/\{(CRC16|SUM8|XOR8)\}\s*$/i)
+        if (!tokenMatch) return trimmed.replace(/\s+/g, '').toUpperCase()
+        const prefix = trimmed.slice(0, tokenMatch.index).replace(/\s+/g, '').toUpperCase()
+        const cks = checksumsOf(prefix)
+        if (!cks) return prefix
+        const kind = tokenMatch[1].toUpperCase()
+        const suffix = kind === 'CRC16' ? cks.crc16.replace(/\s+/g, '') : kind === 'SUM8' ? cks.sum8 : cks.xor8
+        return prefix + suffix
+      }
+
+      /** Built-in hardware reset / bootloader DTR+RTS sequences. */
+      const RESET_MACROS = [
+        {
+          id: 'rts-reset',
+          labelKey: 'macroRtsReset',
+          hintKey: 'macroRtsResetHint',
+          steps: [{ rts: true, waitMs: 100 }, { rts: false, waitMs: 0 }],
+        },
+        {
+          id: 'esp32-boot',
+          labelKey: 'macroEsp32',
+          hintKey: 'macroEsp32Hint',
+          steps: [
+            { dtr: false, rts: true, waitMs: 100 },
+            { dtr: true, rts: false, waitMs: 60 },
+            { dtr: false, waitMs: 0 },
+          ],
+        },
+        {
+          id: 'stm32-isp',
+          labelKey: 'macroStm32',
+          hintKey: 'macroStm32Hint',
+          steps: [
+            { dtr: true, rts: true, waitMs: 100 },
+            { rts: false, waitMs: 0 },
+          ],
+        },
+        {
+          id: 'break-wake',
+          labelKey: 'macroBreakWake',
+          hintKey: 'macroBreakWakeHint',
+          steps: [{ break: true, waitMs: 60 }, { break: false, waitMs: 0 }],
+        },
+      ]
+
+      /** Format a frame (with surrounding context) or bookmarked frames as clean Markdown for an AI Agent. */
+      function formatAgentMarkdown(targetFrame) {
+        const lines = []
+        const portLabel = state.activePort || state.port || 'unknown'
+        const baudLabel = state.activeBaud || state.baud || ''
+        lines.push(`### UART Diagnostic Snapshot`)
+        lines.push(`- **Link**: \`${portLabel}\` @ \`${baudLabel}\` · encoding=\`${state.encoding}\` · protocol=\`${state.protocol}\``)
+        if (targetFrame) {
+          const cks = checksumsOf(targetFrame.raw)
+          const note = state.bookmarks[targetFrame.seq]
+          const decoded = decodeFrameFields(targetFrame)
+          lines.push(`- **Target Frame**: \`#${targetFrame.seq}\` \`${String(targetFrame.direction ?? '').toUpperCase()}\` \`${targetFrame._time ?? fmtTime(targetFrame.timestamp)}\` (${fmtDelta(targetFrame._deltaMs)}, ${targetFrame.length}B)`)
+          if (note) lines.push(`- **Bookmark Note**: ${note}`)
+          if (cks) lines.push(`- **Checksums**: Sum8=\`0x${cks.sum8}\`, XOR=\`0x${cks.xor8}\`, Modbus CRC16=\`${cks.crc16}\``)
+          if (decoded.length > 0) lines.push(`- **Decoded Fields**: ${decoded.map((d) => `${d.name}=\`${d.value}\``).join(', ')}`)
+          lines.push(`- **HEX**: \`${frameHex(targetFrame)}\``)
+          lines.push(`- **Text**: \`${frameText(targetFrame)}\``)
+          const idx = state.frames.findIndex((f) => f.seq === targetFrame.seq)
+          if (idx >= 0) {
+            const slice = state.frames.slice(Math.max(0, idx - 3), Math.min(state.frames.length, idx + 4))
+            lines.push('', '#### Surrounding Context', '```text')
+            for (const f of slice) {
+              if (f._mark) {
+                lines.push(`--- MARK ${f._time}: ${f.data} ---`)
+                continue
+              }
+              const marker = f.seq === targetFrame.seq ? '>>>' : '   '
+              lines.push(`${marker} #${String(f.seq).padEnd(4)} ${f._time} ${String(f.direction).toUpperCase()} (${f.length}B) ${frameHex(f)}  | ${frameText(f)}`)
+            }
+            lines.push('```')
+          }
+        } else {
+          const marked = state.frames.filter((f) => f._mark || state.bookmarks[f.seq] !== undefined)
+          const list = marked.length > 0 ? marked : currentFrames().slice(-20)
+          lines.push(`- **Scope**: ${marked.length > 0 ? `${marked.length} bookmarked frame(s)` : `last ${list.length} visible frame(s)`}`)
+          lines.push('', '```text')
+          for (const f of list) {
+            if (f._mark) {
+              lines.push(`--- MARK ${f._time}: ${f.data} ---`)
+              continue
+            }
+            const note = state.bookmarks[f.seq] ? `  // ${state.bookmarks[f.seq]}` : ''
+            lines.push(`#${String(f.seq).padEnd(4)} ${f._time} ${String(f.direction).toUpperCase()} (${f.length}B) ${frameHex(f)}  | ${frameText(f)}${note}`)
+          }
+          lines.push('```')
+        }
+        return lines.join('\n')
+      }
       /**
        * Printable form of the DECODED text.
        *
@@ -244,10 +519,11 @@ window.__ModuleLoader__.load({
 
       // tabs -------------------------------------------------------------------
       refs.tabMonitor = el('button', { class: 'uart-tab is-active', 'data-tab': 'monitor', type: 'button', text: t('tabMonitor'), onclick: () => setTab('monitor') })
+      refs.tabPlotter = el('button', { class: 'uart-tab', 'data-tab': 'plotter', type: 'button', text: t('tabPlotter'), onclick: () => setTab('plotter') })
       refs.tabOrchestrator = el('button', { class: 'uart-tab', 'data-tab': 'orchestrator', type: 'button', text: t('tabOrchestrator'), onclick: () => setTab('orchestrator') })
       refs.tabHistory = el('button', { class: 'uart-tab', 'data-tab': 'history', type: 'button', text: t('tabHistory'), onclick: () => setTab('history') })
       refs.tabCapture = el('button', { class: 'uart-tab', 'data-tab': 'capture', type: 'button', text: t('tabCapture'), onclick: () => setTab('capture') })
-      refs.tabs = el('div', { class: 'uart-tabs' }, refs.tabMonitor, refs.tabOrchestrator, refs.tabHistory, refs.tabCapture)
+      refs.tabs = el('div', { class: 'uart-tabs' }, refs.tabMonitor, refs.tabPlotter, refs.tabOrchestrator, refs.tabHistory, refs.tabCapture)
 
       const header = el(
         'div',
@@ -256,9 +532,9 @@ window.__ModuleLoader__.load({
           'div',
           { class: 'uart-heading' },
           el('h1', { class: 'uart-title', text: t('title') }),
-          el('p', { class: 'uart-intro', text: t('intro') }),
         ),
         refs.tabs,
+        el('span', { class: 'uart-spacer' }),
         el(
           'div',
           { class: 'uart-head-actions' },
@@ -277,6 +553,7 @@ window.__ModuleLoader__.load({
       )
 
       refs.banner = el('div', { class: 'uart-banner', style: { display: 'none' } })
+      refs.toast = el('div', { class: 'uart-toast', style: { display: 'none' } })
       /** Persistent ownership strip: the Agent holds the port, so inputs are locked. */
       refs.owner = el('div', { class: 'uart-banner is-agent', style: { display: 'none' } })
 
@@ -358,21 +635,40 @@ window.__ModuleLoader__.load({
         },
       })
 
-      const rail = el(
+      refs.macroBtns = RESET_MACROS.map((macro) =>
+        el('button', {
+          class: 'uart-button is-compact uart-macro-btn',
+          type: 'button',
+          'data-macro': macro.id,
+          text: t(macro.labelKey),
+          title: t(macro.hintKey),
+          onclick: () => runResetMacro(macro),
+        }),
+      )
+      refs.macroGrid = el('div', { class: 'uart-macro-grid' }, ...refs.macroBtns)
+
+      refs.portRefresh = el('button', {
+        class: 'uart-button is-quiet uart-port-refresh',
+        type: 'button',
+        text: '↻',
+        title: t('refreshPorts'),
+        'aria-label': t('refreshPorts'),
+        onclick: () => loadPorts(true),
+      })
+      refs.liveEncodingTag = el('span', { class: 'uart-live-tag', text: t('liveTag'), style: { display: 'none' } })
+      refs.rail = el(
         'div',
         { class: 'uart-card uart-rail' },
         el(
           'div',
           { class: 'uart-group uart-port-group' },
           el('p', { class: 'uart-group-title', text: t('sectionPort') }),
-          el('div', { class: 'uart-field uart-port-field' }, refs.port, refs.portList),
-          // Baud and encoding side by side: two short values stacked wasted a third
-          // of the rail's height for nothing.
+          el('div', { class: 'uart-field uart-port-field' }, el('div', { class: 'uart-port-input-row' }, refs.port, refs.portRefresh), refs.portList),
           el(
             'div',
             { class: 'uart-row2' },
             el('div', { class: 'uart-field' }, el('label', { class: 'uart-label', for: 'uart-baud', text: t('baud') }), refs.baud),
-            el('div', { class: 'uart-field' }, el('label', { class: 'uart-label', for: 'uart-encoding', text: t('encoding') }), refs.encoding),
+            el('div', { class: 'uart-field' }, el('label', { class: 'uart-label uart-label-row', for: 'uart-encoding' }, t('encoding'), refs.liveEncodingTag), refs.encoding),
           ),
           el(
             'details',
@@ -398,8 +694,11 @@ window.__ModuleLoader__.load({
           el('div', { class: 'uart-signal-row' }, el('span', { class: 'uart-signal-name', text: t('dtr') }), refs.dtr),
           el('div', { class: 'uart-signal-row' }, el('span', { class: 'uart-signal-name', text: t('rts') }), refs.rts),
           refs.break,
+          el('p', { class: 'uart-group-title uart-sub-title', text: t('sectionMacros') }),
+          refs.macroGrid,
         ),
       )
+      const rail = refs.rail
 
       // tape --------------------------------------------------------------------
       refs.dir = el('select', { class: 'uart-select', 'aria-label': t('filterAll'), onchange: (event) => { state.filter.dir = event.target.value; renderTape() } })
@@ -430,26 +729,55 @@ window.__ModuleLoader__.load({
         title: t('toggleHex'),
         onclick: () => { state.showHex = !state.showHex; syncHexToggle(); renderTape(); savePrefs() },
       })
+      refs.deltaToggle = el('button', {
+        class: 'uart-hex-toggle is-off',
+        type: 'button',
+        text: 'Δt',
+        title: t('toggleDelta'),
+        onclick: () => { state.showDelta = !state.showDelta; syncDeltaToggle(); renderTape(); savePrefs() },
+      })
       refs.follow = el('input', {
         type: 'checkbox',
         checked: true,
-        onchange: (event) => { state.follow = event.target.checked },
+        onchange: (event) => {
+          state.follow = event.target.checked
+          if (state.follow) {
+            state.unseenWhilePaused = 0
+            syncJumpBottom()
+            refs.tape.scrollTop = refs.tape.scrollHeight
+          }
+        },
+      })
+      refs.record = el('button', {
+        class: 'uart-button is-quiet is-compact uart-record-btn',
+        type: 'button',
+        'data-action': 'record-log',
+        text: t('recordStart'),
+        title: t('recordHint'),
+        onclick: () => toggleRecord(),
+      })
+      refs.exportHtml = el('button', {
+        class: 'uart-button is-quiet is-compact',
+        type: 'button',
+        'data-action': 'export-html',
+        text: t('exportHtml'),
+        title: t('exportHtmlHint'),
+        onclick: () => exportHtmlReport(),
       })
       refs.count = el('span', { class: 'uart-count', text: t('frameCount', { count: 0 }) })
       refs.copyAll = el('button', {
-        class: 'uart-button',
+        class: 'uart-button is-quiet is-compact',
         type: 'button',
         text: t('copyAll'),
         title: t('copyAllHint'),
         onclick: () => {
-          const hexFilter = state.filter.hex.replace(/\s+/g, '').toUpperCase()
-          const visible = state.frames.filter((frame) => passes(frame, hexFilter))
+          const visible = currentFrames()
           if (visible.length === 0) return
           copyText(visible.map(frameText).join('\n'))
         },
       })
       refs.clear = el('button', {
-        class: 'uart-button',
+        class: 'uart-button is-quiet is-compact is-danger-hover',
         type: 'button',
         text: t('clear'),
         onclick: () => {
@@ -463,7 +791,7 @@ window.__ModuleLoader__.load({
         },
       })
       refs.exportCsv = el('button', {
-        class: 'uart-button',
+        class: 'uart-button is-quiet is-compact',
         type: 'button',
         text: t('exportCsv'),
         'data-action': 'export-csv',
@@ -471,7 +799,7 @@ window.__ModuleLoader__.load({
         onclick: () => exportFrames('csv'),
       })
       refs.exportJson = el('button', {
-        class: 'uart-button',
+        class: 'uart-button is-quiet is-compact',
         type: 'button',
         text: t('exportJson'),
         'data-action': 'export-json',
@@ -479,7 +807,7 @@ window.__ModuleLoader__.load({
         onclick: () => exportFrames('json'),
       })
       refs.replay = el('button', {
-        class: 'uart-button',
+        class: 'uart-button is-quiet is-compact',
         type: 'button',
         text: t('replay'),
         'data-action': 'replay',
@@ -525,16 +853,39 @@ window.__ModuleLoader__.load({
         onclick: () => jumpSearch(1),
       })
       refs.searchCount = el('span', { class: 'uart-search-count', text: '' })
-      const searchBar = el(
-        'div',
-        { class: 'uart-search-bar' },
-        refs.searchInput,
-        refs.searchPrev,
-        refs.searchNext,
-        refs.searchCount,
-        el('span', { class: 'uart-spacer' }),
-        el('span', { class: 'uart-hint', text: t('searchHint') }),
-      )
+
+      refs.rulesToggle = el('button', {
+        class: 'uart-button is-quiet is-compact',
+        type: 'button',
+        'data-action': 'toggle-rules',
+        text: t('rulesBtn'),
+        title: t('rulesHint'),
+        onclick: () => toggleDrawer('rules'),
+      })
+      refs.responderToggle = el('button', {
+        class: 'uart-button is-quiet is-compact',
+        type: 'button',
+        'data-action': 'toggle-responder',
+        text: t('responderBtn'),
+        title: t('responderHint'),
+        onclick: () => toggleDrawer('responder'),
+      })
+      refs.addMark = el('button', {
+        class: 'uart-button is-quiet is-compact',
+        type: 'button',
+        'data-action': 'add-mark',
+        text: t('addMark'),
+        title: t('addMarkHint'),
+        onclick: () => insertMark(),
+      })
+      refs.copyAgent = el('button', {
+        class: 'uart-button is-quiet is-compact',
+        type: 'button',
+        'data-action': 'copy-agent',
+        text: t('copyAgent'),
+        title: t('copyAgentHint'),
+        onclick: () => copyText(formatAgentMarkdown(null)),
+      })
 
       const tapeHead = el(
         'div',
@@ -545,43 +896,133 @@ window.__ModuleLoader__.load({
           refs.dir,
           refs.filterHex,
           refs.filterText,
+          el('span', { class: 'uart-vsep' }),
+          refs.searchInput,
+          refs.searchPrev,
+          refs.searchNext,
+          refs.searchCount,
           el('span', { class: 'uart-spacer' }),
-          refs.count,
-          refs.copyAll,
-          refs.exportCsv,
-          refs.exportJson,
-          refs.replay,
+          refs.rulesToggle,
+          refs.responderToggle,
+          refs.record,
+          el(
+            'details',
+            { class: 'uart-menu' },
+            el('summary', { class: 'uart-button is-quiet is-compact uart-menu-btn', text: t('moreMenu') }),
+            el(
+              'div',
+              { class: 'uart-menu-pop' },
+              refs.copyAll,
+              refs.copyAgent,
+              refs.exportCsv,
+              refs.exportJson,
+              refs.exportHtml,
+              refs.replay,
+            ),
+          ),
           refs.clear,
         ),
         el(
           'div',
           { class: 'uart-tape-row uart-tape-meta' },
           el('span', { class: 'uart-telemetry' }, refs.rateLabel, refs.tally),
+          refs.count,
           el('span', { class: 'uart-spacer' }),
+          refs.addMark,
+          refs.deltaToggle,
           refs.hexToggle,
           el('label', { class: 'uart-toggle' }, refs.ascii, t('ascii')),
           el('label', { class: 'uart-toggle' }, refs.follow, t('follow')),
         ),
-        searchBar,
       )
 
-      refs.tape = el('div', { class: 'uart-tape' })
-      const tapeCard = el('div', { class: 'uart-card uart-tape-card' }, tapeHead, refs.tape)
+      refs.drawer = el('div', { class: 'uart-drawer', style: { display: 'none' } })
+      refs.tapeCols = el('div', { class: 'uart-tape-cols' })
+      refs.tape = el('div', {
+        class: 'uart-tape',
+        onscroll: () => {
+          const gap = refs.tape.scrollHeight - refs.tape.scrollTop - refs.tape.clientHeight
+          if (gap > 40 && state.follow) {
+            state.follow = false
+            refs.follow.checked = false
+            syncJumpBottom()
+          } else if (gap <= 12 && !state.follow) {
+            state.follow = true
+            refs.follow.checked = true
+            state.unseenWhilePaused = 0
+            syncJumpBottom()
+          }
+        },
+      })
+      refs.jumpBottom = el('button', {
+        class: 'uart-jump-bottom',
+        type: 'button',
+        style: { display: 'none' },
+        onclick: () => {
+          state.follow = true
+          refs.follow.checked = true
+          state.unseenWhilePaused = 0
+          refs.tape.scrollTop = refs.tape.scrollHeight
+          syncJumpBottom()
+        },
+      })
+      refs.inspector = el('div', { class: 'uart-inspector', style: { display: 'none' } })
+      const tapeWrap = el('div', { class: 'uart-tape-wrap' }, refs.tape, refs.jumpBottom)
+      const tapeCard = el('div', { class: 'uart-card uart-tape-card' }, tapeHead, refs.drawer, refs.tapeCols, tapeWrap, refs.inspector)
       // composer ----------------------------------------------------------------
       refs.sendText = el('textarea', {
         class: 'uart-textarea',
         placeholder: t('sendPlaceholder'),
-        oninput: (event) => { state.sendText = event.target.value; syncSend() },
+        oninput: (event) => {
+          state.sendText = event.target.value
+          state.cmdHistIdx = -1
+          syncSend()
+        },
         onkeydown: (event) => {
           if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
             event.preventDefault()
             send()
+            return
+          }
+          if (event.key === 'ArrowUp' && state.cmdHistory.length > 0 && !event.shiftKey) {
+            const atStart = refs.sendText.selectionStart === 0 && refs.sendText.selectionEnd === 0
+            if (atStart || state.sendText.length === 0) {
+              event.preventDefault()
+              if (state.cmdHistIdx === -1) state.cmdDraft = state.sendText
+              state.cmdHistIdx = Math.min(state.cmdHistory.length - 1, state.cmdHistIdx + 1)
+              const item = state.cmdHistory[state.cmdHistIdx]
+              state.sendText = item.text
+              if (item.mode === 'hex' || item.mode === 'text') setSendMode(item.mode)
+              refs.sendText.value = state.sendText
+              syncSend()
+            }
+          } else if (event.key === 'ArrowDown' && state.cmdHistIdx >= 0 && !event.shiftKey) {
+            const atEnd = refs.sendText.selectionStart === refs.sendText.value.length
+            if (atEnd) {
+              event.preventDefault()
+              state.cmdHistIdx -= 1
+              state.sendText = state.cmdHistIdx < 0 ? state.cmdDraft : state.cmdHistory[state.cmdHistIdx].text
+              refs.sendText.value = state.sendText
+              syncSend()
+            }
           }
         },
       })
-      refs.lineEnding = el('select', { class: 'uart-select', id: 'uart-line-ending', style: { width: '80px' }, onchange: (event) => { state.lineEnding = event.target.value; syncSend() } })
+      refs.sendModeSeg = el('div', { class: 'uart-seg uart-send-mode' })
+      refs.sendModeBtns = ['text', 'hex'].map((mode) =>
+        el('button', {
+          class: `uart-seg-button${mode === 'text' ? ' is-active' : ''}`,
+          type: 'button',
+          'data-send-mode': mode,
+          text: mode === 'text' ? t('sendModeText') : 'HEX',
+          onclick: () => setSendMode(mode),
+        }),
+      )
+      refs.sendModeSeg.append(...refs.sendModeBtns)
+      refs.sendError = el('span', { class: 'uart-send-error', style: { display: 'none' } })
+      refs.lineEnding = el('select', { class: 'uart-select', id: 'uart-line-ending', style: { width: '76px' }, onchange: (event) => { state.lineEnding = event.target.value; syncSend() } })
       refs.lineEnding.append(el('option', { value: '\r\n', text: 'CRLF' }), el('option', { value: '\n', text: 'LF' }), el('option', { value: '', text: t('none') }))
-      refs.send = el('button', { class: 'uart-button is-primary', type: 'button', text: t('send'), onclick: send, style: { width: '100%' } })
+      refs.send = el('button', { class: 'uart-button is-primary uart-send-btn', type: 'button', text: t('send'), onclick: send })
 
       // Quick commands: one-click presets, saved with the other prefs.
       refs.quickBar = el('div', { class: 'uart-quick' })
@@ -598,7 +1039,7 @@ window.__ModuleLoader__.load({
           }
           const label = window.prompt(t('quickLabelPrompt'), text.slice(0, 24))
           if (label === null) return
-          state.quick.unshift({ label: label.trim() || text.slice(0, 24), text })
+          state.quick.unshift({ label: label.trim() || text.slice(0, 24), text, mode: state.sendMode })
           state.quick = state.quick.slice(0, 24)
           savePrefs()
           renderQuick()
@@ -640,23 +1081,25 @@ window.__ModuleLoader__.load({
           'div',
           { class: 'uart-composer' },
           refs.sendText,
-          el(
-            'div',
-            { class: 'uart-composer-side' },
-            el('div', { class: 'uart-field', style: { flexDirection: 'row', alignItems: 'center', gap: '6px' } },
-              el('label', { class: 'uart-label', for: 'uart-line-ending', text: t('lineEnding') }),
-              refs.lineEnding,
-            ),
-            refs.send,
-            el('div', { class: 'uart-auto-row' },
-              el('label', { class: 'uart-label', text: t('autoInterval') }),
-              refs.autoInterval,
-              el('label', { class: 'uart-label', text: t('autoCount') }),
-              refs.autoCount,
-              refs.autoToggle,
-            ),
-            el('span', { class: 'uart-hint', text: t('sendHint') }),
+          refs.send,
+        ),
+        el(
+          'div',
+          { class: 'uart-composer-foot' },
+          refs.sendModeSeg,
+          el('div', { class: 'uart-composer-ending' },
+            el('label', { class: 'uart-label', for: 'uart-line-ending', text: t('lineEnding') }),
+            refs.lineEnding,
           ),
+          refs.sendError,
+          el('div', { class: 'uart-auto-row' },
+            el('label', { class: 'uart-label', text: t('autoInterval') }),
+            refs.autoInterval,
+            el('label', { class: 'uart-label', text: t('autoCount') }),
+            refs.autoCount,
+            refs.autoToggle,
+          ),
+          el('span', { class: 'uart-hint', text: t('sendHint') }),
         ),
         refs.replayInput,
       )
@@ -801,13 +1244,17 @@ window.__ModuleLoader__.load({
           el(
             'div',
             { class: 'uart-tape-head' },
-            refs.histDir,
-            refs.histHex,
-            refs.histText,
-            el('span', { class: 'uart-spacer' }),
-            refs.histCount,
-            refs.histCopy,
-            refs.histReload,
+            el(
+              'div',
+              { class: 'uart-tape-row' },
+              refs.histDir,
+              refs.histHex,
+              refs.histText,
+              el('span', { class: 'uart-spacer' }),
+              refs.histCount,
+              refs.histCopy,
+              refs.histReload,
+            ),
           ),
           el(
             'div',
@@ -889,9 +1336,87 @@ window.__ModuleLoader__.load({
         ),
       )
 
+      // plotter ------------------------------------------------------------------
+      refs.plotRegex = el('input', {
+        class: 'uart-input uart-plot-regex',
+        placeholder: t('plotRegexPlaceholder'),
+        title: t('plotRegexHint'),
+        oninput: (event) => { state.plotter.regex = event.target.value; savePrefs() },
+      })
+      refs.plotWindow = el('select', {
+        class: 'uart-select',
+        style: { width: '92px' },
+        onchange: (event) => { state.plotter.window = Number(event.target.value) || 200; schedulePlotDraw() },
+      })
+      for (const n of [50, 200, 500, 1000]) refs.plotWindow.append(el('option', { value: String(n), text: t('plotPoints', { count: n }) }))
+      refs.plotWindow.value = '200'
+      refs.plotPause = el('button', {
+        class: 'uart-button is-compact',
+        type: 'button',
+        'data-action': 'plot-pause',
+        text: t('plotPause'),
+        onclick: () => {
+          state.plotter.paused = !state.plotter.paused
+          refs.plotPause.textContent = state.plotter.paused ? t('plotResume') : t('plotPause')
+          refs.plotPause.classList.toggle('is-active-soft', state.plotter.paused)
+        },
+      })
+      refs.plotExport = el('button', {
+        class: 'uart-button is-quiet is-compact',
+        type: 'button',
+        text: t('exportCsv'),
+        onclick: () => exportPlotCsv(),
+      })
+      refs.plotClear = el('button', {
+        class: 'uart-button is-quiet is-compact is-danger-hover',
+        type: 'button',
+        text: t('clear'),
+        onclick: () => {
+          state.plotter.channels.clear()
+          state.plotter.samples = 0
+          renderPlotLegend()
+          schedulePlotDraw()
+        },
+      })
+      refs.plotLegend = el('div', { class: 'uart-plot-legend' })
+      refs.plotCanvas = el('canvas', { class: 'uart-plot-canvas' })
+      refs.plotEmpty = el('div', { class: 'uart-empty uart-plot-empty' },
+        el('div', { class: 'uart-empty-title', text: t('plotEmptyTitle') }),
+        el('div', { class: 'uart-empty-body', text: t('plotEmptyBody') }),
+      )
+      refs.plotCanvas.addEventListener('pointermove', (event) => {
+        const rect = refs.plotCanvas.getBoundingClientRect()
+        state.plotter.hoverX = event.clientX - rect.left
+        schedulePlotDraw()
+      })
+      refs.plotCanvas.addEventListener('pointerleave', () => {
+        state.plotter.hoverX = null
+        schedulePlotDraw()
+      })
+      const plotterBody = el(
+        'div',
+        { class: 'uart-body uart-plotter-body', style: { display: 'none' } },
+        el(
+          'div',
+          { class: 'uart-tape-head uart-plot-head' },
+          el(
+            'div',
+            { class: 'uart-tape-row' },
+            refs.plotRegex,
+            refs.plotWindow,
+            el('span', { class: 'uart-spacer' }),
+            refs.plotPause,
+            refs.plotExport,
+            refs.plotClear,
+          ),
+          refs.plotLegend,
+        ),
+        el('div', { class: 'uart-plot-stage' }, refs.plotCanvas, refs.plotEmpty),
+      )
+
       refs.railGrip = el('div', { class: 'uart-grip', title: t('dragDivider') })
       refs.body = el('div', { class: 'uart-body is-monitor' }, rail, refs.railGrip, el('div', { class: 'uart-main' }, tapeCard, composer))
-      root.append(header, refs.owner, refs.banner, refs.body, orchestratorBody, historyBody, captureBody)
+      root.append(header, refs.owner, refs.banner, refs.body, plotterBody, orchestratorBody, historyBody, captureBody, refs.toast)
 
       // ── rendering ────────────────────────────────────────────────────────────
       /**
@@ -902,20 +1427,635 @@ window.__ModuleLoader__.load({
        */
       function packFrame(frame) {
         if (frame._packed) return frame
+        const ts = Date.parse(frame.timestamp)
+        frame._tsMs = Number.isFinite(ts) ? ts : null
+        const prev = state.frames.length > 0 ? state.frames[state.frames.length - 1] : null
+        frame._deltaMs = (frame._tsMs !== null && prev && prev._tsMs !== null) ? Math.max(0, frame._tsMs - prev._tsMs) : null
         frame._time = fmtTime(frame.timestamp)
         frame._hex = prettyHex(frame.raw)
         frame._text = textOf(frame)
         frame._packed = true
         return frame
       }
-      const frameTime = (frame) => frame._time ?? fmtTime(frame.timestamp)
+      const frameTime = (frame) => (state.showDelta ? fmtDelta(frame._deltaMs) : (frame._time ?? fmtTime(frame.timestamp)))
       const frameHex = (frame) => frame._hex ?? prettyHex(frame.raw)
       const frameText = (frame) => frame._text ?? textOf(frame)
 
+      function renderTapeCols() {
+        const hasHex = state.showHex
+        const hasAscii = state.showAscii || !hasHex
+        refs.tapeCols.className = `uart-tape-cols${hasHex ? ' has-hex' : ' no-hex'}${hasAscii ? ' has-ascii' : ' no-ascii'}`
+        refs.tapeCols.textContent = ''
+        refs.tapeCols.append(
+          el('span', { class: 'uart-col-time', text: state.showDelta ? 'Δt' : t('histColTime') }),
+          el('span', { class: 'uart-col-dir', text: t('histColDir') }),
+          el('span', { class: 'uart-col-len', text: t('histColLen') }),
+        )
+        if (hasHex) refs.tapeCols.append(el('span', { class: 'uart-col-hex', text: 'HEX' }))
+        if (hasHex && hasAscii) refs.tapeCols.append(el('span', { class: 'uart-col-sep' }))
+        if (hasAscii) refs.tapeCols.append(el('span', { class: 'uart-col-ascii', text: t('histColText') }))
+      }
+
+      function renderInspector() {
+        const seq = state.selectedSeq
+        if (seq === null) {
+          refs.inspector.style.display = 'none'
+          return
+        }
+        const frame = state.frames.find((item) => item.seq === seq && !item._mark)
+        if (!frame) {
+          state.selectedSeq = null
+          refs.inspector.style.display = 'none'
+          return
+        }
+        const cks = checksumsOf(frame.raw)
+        const decodedFields = decodeFrameFields(frame)
+        const hasBookmark = state.bookmarks[frame.seq] !== undefined
+        refs.inspector.style.display = ''
+        refs.inspector.textContent = ''
+        const isTx = frame.direction === 'tx'
+        refs.inspector.append(
+          el(
+            'div',
+            { class: 'uart-inspector-head' },
+            el('span', { class: `uart-dir ${isTx ? 'is-tx' : 'is-rx'}`, text: isTx ? 'TX' : 'RX' }),
+            el('span', { class: 'uart-inspector-meta', text: `#${frame.seq} · ${frame._time ?? fmtTime(frame.timestamp)} · ${fmtDelta(frame._deltaMs)} · ${frame.length} B` }),
+            el('span', { class: 'uart-spacer' }),
+            cks
+              ? el(
+                  'span',
+                  { class: 'uart-inspector-cks' },
+                  el('span', { text: `Sum8 ${cks.sum8}` }),
+                  el('span', { text: `XOR ${cks.xor8}` }),
+                  el('span', { text: `CRC16 ${cks.crc16}` }),
+                )
+              : null,
+            el('button', {
+              class: `uart-button is-quiet is-compact${hasBookmark ? ' is-starred' : ''}`,
+              type: 'button',
+              'data-action': 'bookmark-frame',
+              text: hasBookmark ? t('bookmarked') : t('bookmark'),
+              onclick: () => toggleBookmark(frame.seq),
+            }),
+            el('button', { class: 'uart-button is-quiet is-compact', type: 'button', 'data-action': 'copy-frame-agent', text: t('copyAgent'), onclick: () => copyText(formatAgentMarkdown(frame)) }),
+            el('button', { class: 'uart-button is-quiet is-compact', type: 'button', text: t('copyHex'), onclick: () => copyText(frameHex(frame)) }),
+            el('button', { class: 'uart-button is-quiet is-compact', type: 'button', text: t('copyText'), onclick: () => copyText(frameText(frame)) }),
+            el('button', { class: 'uart-button is-quiet is-compact', type: 'button', text: '×', title: t('close'), onclick: () => selectFrame(null) }),
+          ),
+          el(
+            'div',
+            { class: 'uart-inspector-body' },
+            el('div', { class: 'uart-inspector-row' }, el('span', { class: 'uart-inspector-k', text: 'HEX' }), el('code', { class: 'uart-inspector-v', text: frameHex(frame) || '—' })),
+            el('div', { class: 'uart-inspector-row' }, el('span', { class: 'uart-inspector-k', text: t('histColText') }), el('code', { class: 'uart-inspector-v', text: frameText(frame) || '—' })),
+            decodedFields.length > 0
+              ? el(
+                  'div',
+                  { class: 'uart-inspector-row' },
+                  el('span', { class: 'uart-inspector-k', text: t('fieldsLabel') }),
+                  el('div', { class: 'uart-inspector-fields' }, ...decodedFields.map((f) =>
+                    el('span', { class: 'uart-field-pill' }, el('span', { class: 'uart-field-pill-k', text: f.name }), el('strong', { text: f.value })),
+                  )),
+                )
+              : null,
+            hasBookmark && state.bookmarks[frame.seq]
+              ? el('div', { class: 'uart-inspector-row' }, el('span', { class: 'uart-inspector-k', text: t('bookmarkNote') }), el('span', { class: 'uart-inspector-note', text: state.bookmarks[frame.seq] }))
+              : null,
+          ),
+        )
+      }
+
+      function toggleBookmark(seq) {
+        if (state.bookmarks[seq] !== undefined) {
+          delete state.bookmarks[seq]
+        } else {
+          const note = window.prompt(t('bookmarkPrompt'), '')
+          if (note === null) return
+          state.bookmarks[seq] = note.trim()
+        }
+        renderTape()
+        renderInspector()
+      }
+
+      function insertMark() {
+        const label = window.prompt(t('markPrompt'), t('markDefault'))
+        if (label === null) return
+        const nowIso = new Date().toISOString()
+        const markFrame = {
+          _mark: true,
+          _packed: true,
+          _time: fmtTime(nowIso),
+          _tsMs: Date.now(),
+          _deltaMs: null,
+          _hex: '',
+          _text: label.trim() || t('markDefault'),
+          seq: `m-${Date.now()}`,
+          timestamp: nowIso,
+          direction: 'mark',
+          raw: '',
+          data: label.trim() || t('markDefault'),
+          length: 0,
+        }
+        state.frames.push(markFrame)
+        renderTape()
+        notify({ tone: 'ok', text: t('markAdded') })
+      }
+
+      // ── rules / dissector / auto-responder drawers ────────────────────────────
+      function syncDrawerButtons() {
+        const activeRules = state.rules.filter((r) => r.enabled).length + state.fields.length
+        refs.rulesToggle.classList.toggle('is-active-soft', state.drawer === 'rules')
+        refs.rulesToggle.textContent = activeRules > 0 ? `${t('rulesBtn')} · ${activeRules}` : t('rulesBtn')
+        const activeResp = state.responder.enabled && state.responder.rules.some((r) => r.enabled)
+        refs.responderToggle.classList.toggle('is-active-soft', state.drawer === 'responder' || activeResp)
+        refs.responderToggle.textContent = activeResp ? `${t('responderBtn')} · ON` : t('responderBtn')
+      }
+
+      function toggleDrawer(kind) {
+        state.drawer = state.drawer === kind ? null : kind
+        renderDrawer()
+        syncDrawerButtons()
+      }
+
+      function renderDrawer() {
+        if (state.drawer === null) {
+          refs.drawer.style.display = 'none'
+          refs.drawer.textContent = ''
+          return
+        }
+        refs.drawer.style.display = ''
+        refs.drawer.textContent = ''
+        if (state.drawer === 'rules') renderRulesDrawer()
+        else if (state.drawer === 'responder') renderResponderDrawer()
+      }
+
+      function renderRulesDrawer() {
+        const rulePat = el('input', { class: 'uart-input', placeholder: t('rulePatternPlaceholder') })
+        const ruleMode = el('select', { class: 'uart-select', style: { width: '78px' } },
+          el('option', { value: 'regex', text: 'Regex' }),
+          el('option', { value: 'text', text: t('sendModeText') }),
+          el('option', { value: 'hex', text: 'HEX' }),
+        )
+        const ruleAct = el('select', { class: 'uart-select', style: { width: '88px' } },
+          el('option', { value: 'red', text: t('ruleRed') }),
+          el('option', { value: 'amber', text: t('ruleAmber') }),
+          el('option', { value: 'green', text: t('ruleGreen') }),
+          el('option', { value: 'blue', text: t('ruleBlue') }),
+          el('option', { value: 'mute', text: t('ruleMute') }),
+        )
+        const addRule = () => {
+          const pattern = rulePat.value.trim()
+          if (!pattern) return
+          state.rules.push({ id: `r-${Date.now()}`, enabled: true, pattern, mode: ruleMode.value, action: ruleAct.value })
+          savePrefs()
+          renderRulesDrawer()
+          renderTape()
+          syncDrawerButtons()
+        }
+
+        const fieldName = el('input', { class: 'uart-input', placeholder: t('fieldNamePlaceholder') })
+        const fieldHdr = el('input', { class: 'uart-input', placeholder: t('fieldHeaderPlaceholder') })
+        const fieldOff = el('input', { class: 'uart-input', type: 'number', min: '0', value: '2', title: t('fieldOffset') })
+        const fieldType = el('select', { class: 'uart-select' },
+          ...['u8', 'i8', 'u16le', 'u16be', 'i16le', 'i16be', 'u32le', 'f32le', 'hex'].map((tp) => el('option', { value: tp, text: tp })),
+        )
+        const fieldScale = el('input', { class: 'uart-input', type: 'number', step: 'any', value: '1', title: t('fieldScale') })
+        const fieldUnit = el('input', { class: 'uart-input', placeholder: t('fieldUnitPlaceholder') })
+        const addField = () => {
+          const name = fieldName.value.trim()
+          if (!name) return
+          state.fields.push({
+            id: `f-${Date.now()}`,
+            name,
+            headerHex: fieldHdr.value.trim(),
+            offset: Math.max(0, Number(fieldOff.value) || 0),
+            type: fieldType.value,
+            scale: Number(fieldScale.value) || 1,
+            unit: fieldUnit.value.trim(),
+          })
+          savePrefs()
+          renderRulesDrawer()
+          renderInspector()
+          syncDrawerButtons()
+        }
+
+        refs.drawer.textContent = ''
+        refs.drawer.append(
+          el(
+            'div',
+            { class: 'uart-drawer-head' },
+            el('strong', { text: t('rulesDrawerTitle') }),
+            el('span', { class: 'uart-spacer' }),
+            el('button', { class: 'uart-button is-quiet is-compact', type: 'button', text: '×', onclick: () => toggleDrawer(null) }),
+          ),
+          el(
+            'div',
+            { class: 'uart-drawer-grid' },
+            el(
+              'div',
+              { class: 'uart-drawer-col' },
+              el('div', { class: 'uart-drawer-sub', text: t('rulesSectionHighlight') }),
+              el('div', { class: 'uart-drawer-form' }, rulePat, ruleMode, ruleAct, el('button', { class: 'uart-button is-compact', type: 'button', 'data-action': 'add-rule', text: '+', onclick: addRule })),
+              el('div', { class: 'uart-drawer-list' }, ...state.rules.map((r, i) =>
+                el('div', { class: 'uart-drawer-item' },
+                  el('input', { type: 'checkbox', checked: r.enabled, onchange: (e) => { r.enabled = e.target.checked; savePrefs(); renderTape(); syncDrawerButtons() } }),
+                  el('span', { class: `uart-rule-dot is-${r.action}` }),
+                  el('code', { class: 'uart-drawer-code', text: r.pattern }),
+                  el('span', { class: 'uart-drawer-tag', text: r.mode }),
+                  el('button', { class: 'uart-button is-quiet is-compact', type: 'button', text: '×', onclick: () => { state.rules.splice(i, 1); savePrefs(); renderRulesDrawer(); renderTape(); syncDrawerButtons() } }),
+                ),
+              )),
+            ),
+            el(
+              'div',
+              { class: 'uart-drawer-col' },
+              el('div', { class: 'uart-drawer-sub', text: t('rulesSectionFields') }),
+              el('div', { class: 'uart-drawer-form uart-field-form' }, fieldName, fieldHdr, fieldOff, fieldType, fieldScale, fieldUnit, el('button', { class: 'uart-button is-compact', type: 'button', 'data-action': 'add-field', text: '+', onclick: addField })),
+              el('div', { class: 'uart-drawer-list' }, state.fields.length === 0
+                ? el('span', { class: 'uart-hint', text: t('fieldsEmptyHint') })
+                : state.fields.map((f, i) =>
+                    el('div', { class: 'uart-drawer-item' },
+                      el('strong', { text: f.name }),
+                      el('code', { class: 'uart-drawer-code', text: `${f.headerHex ? `${f.headerHex}@` : ''}off=${f.offset} ${f.type}${f.scale !== 1 ? ` ×${f.scale}` : ''}${f.unit ? ` ${f.unit}` : ''}` }),
+                      el('button', { class: 'uart-button is-quiet is-compact', type: 'button', text: '×', onclick: () => { state.fields.splice(i, 1); savePrefs(); renderRulesDrawer(); renderInspector(); syncDrawerButtons() } }),
+                    ),
+                  )),
+            ),
+          ),
+        )
+      }
+
+      function renderResponderDrawer() {
+        const matchIn = el('input', { class: 'uart-input', placeholder: t('respMatchPlaceholder') })
+        const matchMode = el('select', { class: 'uart-select', style: { width: '74px' } },
+          el('option', { value: 'regex', text: 'Regex' }),
+          el('option', { value: 'text', text: t('sendModeText') }),
+          el('option', { value: 'hex', text: 'HEX' }),
+        )
+        const replyIn = el('input', { class: 'uart-input', placeholder: t('respReplyPlaceholder') })
+        const replyMode = el('select', { class: 'uart-select', style: { width: '70px' } },
+          el('option', { value: 'text', text: t('sendModeText') }),
+          el('option', { value: 'hex', text: 'HEX' }),
+        )
+        const delayIn = el('input', { class: 'uart-input', type: 'number', min: '0', value: '20', title: t('respDelay'), style: { width: '62px' } })
+        const addResp = () => {
+          const pattern = matchIn.value.trim()
+          const reply = replyIn.value
+          if (!pattern || !reply) return
+          state.responder.rules.push({
+            id: `ar-${Date.now()}`,
+            enabled: true,
+            pattern,
+            matchMode: matchMode.value,
+            reply,
+            replyMode: replyMode.value,
+            delayMs: Math.max(0, Number(delayIn.value) || 0),
+            hits: 0,
+          })
+          state.responder.enabled = true
+          savePrefs()
+          renderResponderDrawer()
+          syncDrawerButtons()
+        }
+
+        const masterToggle = el('input', {
+          type: 'checkbox',
+          checked: state.responder.enabled,
+          onchange: (e) => {
+            state.responder.enabled = e.target.checked
+            if (!state.responder.enabled) clearResponderTimers()
+            savePrefs()
+            syncDrawerButtons()
+          },
+        })
+
+        refs.drawer.textContent = ''
+        refs.drawer.append(
+          el(
+            'div',
+            { class: 'uart-drawer-head' },
+            el('strong', { text: t('responderDrawerTitle') }),
+            el('label', { class: 'uart-toggle' }, masterToggle, t('responderMaster')),
+            el('span', { class: 'uart-hint', text: t('responderTemplateHint') }),
+            el('span', { class: 'uart-spacer' }),
+            el('button', { class: 'uart-button is-quiet is-compact', type: 'button', text: '×', onclick: () => toggleDrawer(null) }),
+          ),
+          el('div', { class: 'uart-drawer-form' }, matchIn, matchMode, el('span', { class: 'uart-drawer-arrow', text: '→' }), replyIn, replyMode, delayIn, el('span', { class: 'uart-hint', text: 'ms' }), el('button', { class: 'uart-button is-compact', type: 'button', 'data-action': 'add-responder', text: '+', onclick: addResp })),
+          el('div', { class: 'uart-drawer-list' }, state.responder.rules.length === 0
+            ? el('span', { class: 'uart-hint', text: t('responderEmpty') })
+            : state.responder.rules.map((r, i) =>
+                el('div', { class: 'uart-drawer-item' },
+                  el('input', { type: 'checkbox', checked: r.enabled, onchange: (e) => { r.enabled = e.target.checked; savePrefs(); syncDrawerButtons() } }),
+                  el('code', { class: 'uart-drawer-code', text: `[${r.matchMode}] ${r.pattern} → [${r.replyMode}] ${r.reply} (${r.delayMs}ms)` }),
+                  el('span', { class: 'uart-drawer-tag', text: `${r.hits ?? 0}×` }),
+                  el('button', { class: 'uart-button is-quiet is-compact', type: 'button', text: '×', onclick: () => { state.responder.rules.splice(i, 1); savePrefs(); renderResponderDrawer(); syncDrawerButtons() } }),
+                ),
+              )),
+        )
+      }
+
+      function clearResponderTimers() {
+        for (const handle of state.responder.timers) clearTimeout(handle)
+        state.responder.timers.clear()
+      }
+
+      function feedResponder(frame) {
+        if (!state.connected || !state.responder.enabled || frame.direction !== 'rx' || frame._mark) return
+        const txt = frameText(frame)
+        const raw = String(frame.raw ?? '').toUpperCase()
+        for (const rule of state.responder.rules) {
+          if (!rule.enabled || !rule.pattern) continue
+          let matched = false
+          if (rule.matchMode === 'hex') {
+            const needle = rule.pattern.replace(/\s+/g, '').toUpperCase()
+            matched = needle.length > 0 && raw.includes(needle)
+          } else if (rule.matchMode === 'text') {
+            matched = txt.includes(rule.pattern)
+          } else {
+            try { matched = new RegExp(rule.pattern, 'i').test(txt) } catch { matched = false }
+          }
+          if (!matched) continue
+          const fire = () => {
+            if (!state.connected || !state.responder.enabled) return
+            rule.hits = (rule.hits ?? 0) + 1
+            if (rule.replyMode === 'hex') {
+              const hex = expandResponderHex(rule.reply)
+              if (hex) postJson('api/write', { data: hex, encoding: 'hex' }).catch(() => {})
+            } else {
+              postJson('api/write', { data: rule.reply.replace(/\\r/g, '\r').replace(/\\n/g, '\n'), encoding: state.encoding }).catch(() => {})
+            }
+            if (state.drawer === 'responder') renderResponderDrawer()
+          }
+          if (rule.delayMs > 0) {
+            const handle = setTimeout(() => { state.responder.timers.delete(handle); fire() }, rule.delayMs)
+            state.responder.timers.add(handle)
+          } else {
+            fire()
+          }
+        }
+      }
+
+      // ── real-time Canvas Serial Plotter ───────────────────────────────────────
+      function feedPlotter(frame) {
+        if (state.plotter.paused || frame._mark || frame.direction !== 'rx') return
+        const pairs = parsePlotValues(frameText(frame), state.plotter.regex)
+        if (!pairs) return
+        const ts = frame._tsMs ?? Date.now()
+        state.plotter.samples += 1
+        let addedChannel = false
+        for (const [name, value] of pairs) {
+          let ch = state.plotter.channels.get(name)
+          if (!ch) {
+            if (state.plotter.channels.size >= 8) continue
+            const color = PLOT_PALETTE[state.plotter.channels.size % PLOT_PALETTE.length]
+            ch = { color, hidden: false, points: [] }
+            state.plotter.channels.set(name, ch)
+            addedChannel = true
+          }
+          ch.points.push({ t: ts, v: value })
+          if (ch.points.length > 1500) ch.points.splice(0, ch.points.length - 1200)
+        }
+        if (state.tab === 'plotter') {
+          if (addedChannel || state.plotter.samples % 4 === 0) renderPlotLegend()
+          schedulePlotDraw()
+        }
+      }
+
+      function renderPlotLegend() {
+        refs.plotLegend.textContent = ''
+        if (state.plotter.channels.size === 0) {
+          refs.plotLegend.append(el('span', { class: 'uart-hint', text: t('plotLegendEmpty') }))
+          return
+        }
+        for (const [name, ch] of state.plotter.channels.entries()) {
+          const slice = ch.points.slice(-state.plotter.window)
+          const vals = slice.map((p) => p.v)
+          const last = vals.length > 0 ? vals[vals.length - 1] : 0
+          const min = vals.length > 0 ? Math.min(...vals) : 0
+          const max = vals.length > 0 ? Math.max(...vals) : 0
+          const chip = el(
+            'button',
+            {
+              class: `uart-plot-chip${ch.hidden ? ' is-hidden' : ''}`,
+              type: 'button',
+              title: `min ${min.toFixed(2)} · max ${max.toFixed(2)}`,
+              onclick: () => { ch.hidden = !ch.hidden; renderPlotLegend(); schedulePlotDraw() },
+            },
+            el('span', { class: 'uart-plot-swatch', style: { background: ch.color } }),
+            el('span', { class: 'uart-plot-ch-name', text: name }),
+            el('span', { class: 'uart-plot-ch-val', text: Number.isInteger(last) ? String(last) : last.toFixed(2) }),
+          )
+          refs.plotLegend.append(chip)
+        }
+      }
+
+      function schedulePlotDraw() {
+        if (state.plotter.raf) return
+        state.plotter.raf = requestAnimationFrame(() => {
+          state.plotter.raf = 0
+          drawPlot()
+        })
+      }
+
+      function drawPlot() {
+        const canvas = refs.plotCanvas
+        const activeChannels = [...state.plotter.channels.entries()].filter(([, ch]) => !ch.hidden && ch.points.length > 0)
+        refs.plotEmpty.style.display = state.plotter.channels.size === 0 ? '' : 'none'
+        const rect = canvas.getBoundingClientRect()
+        if (rect.width < 20 || rect.height < 20) return
+        const dpr = window.devicePixelRatio || 1
+        const w = Math.floor(rect.width)
+        const h = Math.floor(rect.height)
+        if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+          canvas.width = Math.floor(w * dpr)
+          canvas.height = Math.floor(h * dpr)
+        }
+        const ctx = canvas.getContext('2d')
+        if (!ctx) return
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+        ctx.clearRect(0, 0, w, h)
+        if (activeChannels.length === 0) return
+
+        const cs = getComputedStyle(root)
+        const borderCol = cs.getPropertyValue('--uart-border').trim() || '#e5e7eb'
+        const textCol = cs.getPropertyValue('--uart-text-2').trim() || '#6b7280'
+        const surfaceCol = cs.getPropertyValue('--uart-surface').trim() || '#ffffff'
+        const inkCol = cs.getPropertyValue('--uart-text').trim() || '#111827'
+
+        const pad = { top: 18, right: 16, bottom: 26, left: 54 }
+        const plotW = Math.max(10, w - pad.left - pad.right)
+        const plotH = Math.max(10, h - pad.top - pad.bottom)
+        const win = state.plotter.window
+
+        let yMin = Infinity
+        let yMax = -Infinity
+        let maxLen = 1
+        for (const [, ch] of activeChannels) {
+          const pts = ch.points.slice(-win)
+          maxLen = Math.max(maxLen, pts.length)
+          for (const p of pts) {
+            if (p.v < yMin) yMin = p.v
+            if (p.v > yMax) yMax = p.v
+          }
+        }
+        if (!Number.isFinite(yMin) || !Number.isFinite(yMax)) return
+        if (yMax === yMin) { yMin -= 1; yMax += 1 }
+        const yPad = (yMax - yMin) * 0.08
+        yMin -= yPad
+        yMax += yPad
+
+        ctx.strokeStyle = borderCol
+        ctx.lineWidth = 1
+        ctx.font = '10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+        ctx.fillStyle = textCol
+        ctx.textAlign = 'right'
+        ctx.textBaseline = 'middle'
+        const ticks = 5
+        for (let i = 0; i <= ticks; i += 1) {
+          const frac = i / ticks
+          const y = pad.top + plotH * (1 - frac)
+          const val = yMin + (yMax - yMin) * frac
+          ctx.beginPath()
+          ctx.moveTo(pad.left, Math.round(y) + 0.5)
+          ctx.lineTo(pad.left + plotW, Math.round(y) + 0.5)
+          ctx.stroke()
+          ctx.fillText(Math.abs(val) >= 100 ? val.toFixed(0) : val.toFixed(2), pad.left - 8, y)
+        }
+
+        const xOf = (idx, len) => pad.left + (len <= 1 ? plotW : (idx / (Math.max(maxLen - 1, 1))) * plotW)
+        const yOf = (v) => pad.top + plotH * (1 - (v - yMin) / (yMax - yMin))
+        for (const [, ch] of activeChannels) {
+          const pts = ch.points.slice(-win)
+          ctx.strokeStyle = ch.color
+          ctx.lineWidth = 1.75
+          ctx.lineJoin = 'round'
+          ctx.beginPath()
+          for (let i = 0; i < pts.length; i += 1) {
+            const x = xOf(i, pts.length)
+            const y = yOf(pts[i].v)
+            if (i === 0) ctx.moveTo(x, y)
+            else ctx.lineTo(x, y)
+          }
+          ctx.stroke()
+        }
+
+        if (state.plotter.hoverX !== null && state.plotter.hoverX >= pad.left && state.plotter.hoverX <= pad.left + plotW && maxLen > 1) {
+          const ratio = (state.plotter.hoverX - pad.left) / plotW
+          const idx = Math.round(ratio * (maxLen - 1))
+          const hx = pad.left + (idx / (maxLen - 1)) * plotW
+          ctx.save()
+          ctx.setLineDash([3, 3])
+          ctx.strokeStyle = textCol
+          ctx.lineWidth = 1
+          ctx.beginPath()
+          ctx.moveTo(hx, pad.top)
+          ctx.lineTo(hx, pad.top + plotH)
+          ctx.stroke()
+          ctx.restore()
+
+          const lines = []
+          for (const [name, ch] of activeChannels) {
+            const pts = ch.points.slice(-win)
+            const pt = pts[Math.min(idx, pts.length - 1)]
+            if (!pt) continue
+            ctx.fillStyle = ch.color
+            ctx.beginPath()
+            ctx.arc(hx, yOf(pt.v), 3.2, 0, Math.PI * 2)
+            ctx.fill()
+            lines.push(`${name}: ${Number.isInteger(pt.v) ? pt.v : pt.v.toFixed(3)}`)
+          }
+          if (lines.length > 0) {
+            const boxW = Math.max(...lines.map((l) => ctx.measureText(l).width)) + 18
+            const boxH = lines.length * 16 + 10
+            const bx = hx + 12 + boxW > pad.left + plotW ? hx - boxW - 12 : hx + 12
+            const by = pad.top + 6
+            ctx.fillStyle = surfaceCol
+            ctx.strokeStyle = borderCol
+            ctx.lineWidth = 1
+            ctx.fillRect(bx, by, boxW, boxH)
+            ctx.strokeRect(bx, by, boxW, boxH)
+            ctx.textAlign = 'left'
+            ctx.textBaseline = 'top'
+            ctx.fillStyle = inkCol
+            lines.forEach((line, i) => ctx.fillText(line, bx + 9, by + 6 + i * 16))
+          }
+        }
+      }
+
+      function exportPlotCsv() {
+        const names = [...state.plotter.channels.keys()]
+        if (names.length === 0) {
+          notify({ tone: 'info', text: t('exportEmpty') })
+          return
+        }
+        const maxLen = Math.max(...names.map((n) => state.plotter.channels.get(n).points.length))
+        const rows = [['index', ...names].join(',')]
+        for (let i = 0; i < maxLen; i += 1) {
+          const cols = [String(i)]
+          for (const n of names) {
+            const pt = state.plotter.channels.get(n).points[i]
+            cols.push(pt ? String(pt.v) : '')
+          }
+          rows.push(cols.join(','))
+        }
+        if (downloadFile(`uart_plot_${Date.now()}.csv`, rows.join('\n'), 'text/csv')) {
+          notify({ tone: 'ok', text: t('exported', { count: maxLen }) })
+        }
+      }
+
+      // ── hardware reset / bootloader macros ────────────────────────────────────
+      async function runResetMacro(macro) {
+        if (!state.connected) {
+          notify({ tone: 'info', text: t('autoNeedsConnection') })
+          return
+        }
+        if (state.macroRunning) return
+        state.macroRunning = true
+        sync()
+        try {
+          for (const step of macro.steps) {
+            const patch = {}
+            if (typeof step.dtr === 'boolean') patch.dtr = step.dtr
+            if (typeof step.rts === 'boolean') patch.rts = step.rts
+            if (typeof step.break === 'boolean') patch.break = step.break
+            Object.assign(state.signals, patch)
+            await postJson('api/signals', patch)
+            if (step.waitMs > 0) await new Promise((r) => setTimeout(r, step.waitMs))
+          }
+          notify({ tone: 'ok', text: t('macroDone', { name: t(macro.labelKey) }) })
+        } catch (error) {
+          notify({ tone: 'error', text: t('signalFailed', { reason: errorText(error) }) })
+        } finally {
+          state.macroRunning = false
+          sync()
+        }
+      }
+
+      function selectFrame(seq) {
+        state.selectedSeq = state.selectedSeq === seq ? null : seq
+        for (const row of refs.tape.querySelectorAll('.uart-frame.is-selected')) row.classList.remove('is-selected')
+        if (state.selectedSeq !== null) {
+          const target = refs.tape.querySelector(`.uart-frame[data-seq="${state.selectedSeq}"]`)
+          if (target) target.classList.add('is-selected')
+        }
+        renderInspector()
+      }
+
+      function syncJumpBottom() {
+        const show = !state.follow && state.visibleCount > 0
+        refs.jumpBottom.style.display = show ? '' : 'none'
+        if (show) {
+          refs.jumpBottom.textContent = state.unseenWhilePaused > 0
+            ? t('jumpBottomNew', { count: state.unseenWhilePaused })
+            : t('jumpBottom')
+        }
+      }
+
       function passes(frame, hexFilter) {
+        if (frame._mark) return true
         if (state.filter.dir !== 'all' && frame.direction !== state.filter.dir) return false
         if (hexFilter.length > 0 && !String(frame.raw ?? '').toUpperCase().includes(hexFilter)) return false
         if (state.filter.text.length > 0 && !String(frame.data ?? '').includes(state.filter.text)) return false
+        if (matchFrameRule(frame) === 'mute') return false
         return true
       }
 
@@ -991,20 +2131,34 @@ window.__ModuleLoader__.load({
       }
 
       function frameRow(frame) {
+        if (frame._mark) {
+          return el(
+            'div',
+            { class: 'uart-mark-row', 'data-seq': String(frame.seq ?? '') },
+            el('span', { class: 'uart-mark-time', text: frame._time }),
+            el('span', { class: 'uart-mark-line' }),
+            el('span', { class: 'uart-mark-label', text: frame._text }),
+            el('span', { class: 'uart-mark-line' }),
+          )
+        }
         const isTx = frame.direction === 'tx'
         const hasHex = state.showHex
         const hasAscii = state.showAscii || !hasHex
         const searching = state.search.hitSeqs.size > 0
         const isHit = searching && state.search.hitSeqs.has(frame.seq)
         const isCurrent = isHit && state.search.currentSeq === frame.seq
+        const isSelected = state.selectedSeq !== null && state.selectedSeq === frame.seq
+        const ruleTone = matchFrameRule(frame)
+        const hasBookmark = state.bookmarks[frame.seq] !== undefined
         const row = el(
           'div',
           {
             class: `uart-frame ${isTx ? 'is-tx' : 'is-rx'}${hasHex ? ' has-hex' : ' no-hex'}${hasAscii ? ' has-ascii' : ' no-ascii'}`
-              + `${isHit ? ' is-hit' : ''}${isCurrent ? ' is-current-hit' : ''}`,
+              + `${isHit ? ' is-hit' : ''}${isCurrent ? ' is-current-hit' : ''}${isSelected ? ' is-selected' : ''}`
+              + `${ruleTone ? ` is-rule-${ruleTone}` : ''}${hasBookmark ? ' is-bookmarked' : ''}`,
             'data-seq': String(frame.seq ?? ''),
           },
-          el('span', { class: 'uart-time', text: frameTime(frame) }),
+          el('span', { class: 'uart-time', text: `${hasBookmark ? '★ ' : ''}${frameTime(frame)}` }),
           el('span', { class: 'uart-dir', text: isTx ? 'TX' : 'RX' }),
           el('span', { class: 'uart-len', text: `${frame.length}B` }),
         )
@@ -1016,7 +2170,8 @@ window.__ModuleLoader__.load({
 
       function renderTape() {
         pendingFrames.length = 0
-        const visible = state.frames.filter(passes)
+        renderTapeCols()
+        const visible = currentFrames()
         state.visibleCount = visible.length
         refs.count.textContent = `${t('frameCount', { count: visible.length })} · ${t('seq', { seq: state.lastSeq })}`
         refs.tape.textContent = ''
@@ -1030,12 +2185,16 @@ window.__ModuleLoader__.load({
               el('div', { class: 'uart-empty-body', text: state.frames.length === 0 ? t('emptyBody') : t('emptyFilteredBody') }),
             ),
           )
+          syncJumpBottom()
+          renderInspector()
           return
         }
         const fragment = document.createDocumentFragment()
         for (const frame of visible.slice(-MAX_ROWS)) fragment.append(frameRow(frame))
         refs.tape.append(fragment)
         if (state.follow) refs.tape.scrollTop = refs.tape.scrollHeight
+        syncJumpBottom()
+        renderInspector()
       }
 
       /**
@@ -1076,7 +2235,12 @@ window.__ModuleLoader__.load({
           while (refs.tape.childElementCount > MAX_ROWS) refs.tape.firstElementChild.remove()
         }
         refs.count.textContent = `${t('frameCount', { count: state.visibleCount })} · ${t('seq', { seq: state.lastSeq })}`
-        if (state.follow) refs.tape.scrollTop = refs.tape.scrollHeight
+        if (state.follow) {
+          refs.tape.scrollTop = refs.tape.scrollHeight
+        } else if (matched > 0) {
+          state.unseenWhilePaused += matched
+          syncJumpBottom()
+        }
         if (pendingFrames.length > 0) scheduleFlush()
       }
 
@@ -1089,12 +2253,12 @@ window.__ModuleLoader__.load({
       function appendFrame(frame) {
         packFrame(frame)
         state.frames.push(frame)
-        // Bulk trim, same reason as the Hub: `slice(-4000)` per frame copied 4000
-        // entries for every single frame and made the console stutter at speed.
         if (state.frames.length > 5000) state.frames.splice(0, state.frames.length - 4000)
         state.rate[state.rate.length - 1] += 1
         if (frame.direction === 'tx') state.txTotal += 1
         else state.rxTotal += 1
+        feedPlotter(frame)
+        feedResponder(frame)
         pendingFrames.push(frame)
         if (pendingFrames.length > 2000) pendingFrames.splice(0, pendingFrames.length - 2000)
         scheduleFlush()
@@ -1125,10 +2289,14 @@ window.__ModuleLoader__.load({
       function sync() {
         const connected = state.connected
         refs.port.disabled = connected
+        refs.portRefresh.disabled = connected
         refs.baud.disabled = connected
         // Encoding is live-tunable: a GBK device already streaming must be readable
         // without dropping the port, so this one stays enabled while connected.
         refs.encoding.disabled = false
+        refs.liveEncodingTag.style.display = connected ? '' : 'none'
+        refs.rail.classList.toggle('is-connected', connected && state.ownsPort)
+        refs.rail.classList.toggle('is-agent-held', connected && !state.ownsPort)
         refs.dataBits.disabled = connected
         refs.parity.disabled = connected
         refs.stopBits.disabled = connected
@@ -1145,26 +2313,63 @@ window.__ModuleLoader__.load({
           const active = state.signals.dtr === (index === 1)
           button.disabled = !connected
           button.setAttribute('aria-pressed', active ? 'true' : 'false')
-          button.style.color = active ? 'var(--uart-text)' : 'var(--uart-text-2)'
-          button.style.background = active ? 'var(--uart-surface-2)' : 'var(--uart-surface)'
+          button.classList.toggle('is-active', active)
         })
         refs.rtsBtns.forEach((button, index) => {
           const active = state.signals.rts === (index === 1)
           button.disabled = !connected
           button.setAttribute('aria-pressed', active ? 'true' : 'false')
-          button.style.color = active ? 'var(--uart-text)' : 'var(--uart-text-2)'
-          button.style.background = active ? 'var(--uart-surface-2)' : 'var(--uart-surface)'
+          button.classList.toggle('is-active', active)
         })
-        refs.break.disabled = !connected
+        refs.break.disabled = !connected || state.macroRunning
+        for (const btn of refs.macroBtns) btn.disabled = !connected || state.macroRunning
+        syncRecord()
+        syncDrawerButtons()
         syncSend()
         syncChips()
+        renderQuick()
+      }
+
+      function setSendMode(mode) {
+        state.sendMode = mode === 'hex' ? 'hex' : 'text'
+        refs.sendModeBtns.forEach((button) => {
+          const active = button.getAttribute('data-send-mode') === state.sendMode
+          button.classList.toggle('is-active', active)
+          button.setAttribute('aria-pressed', active ? 'true' : 'false')
+        })
+        refs.sendText.placeholder = state.sendMode === 'hex' ? t('sendHexPlaceholder') : t('sendPlaceholder')
+        refs.lineEnding.disabled = state.sendMode === 'hex'
+        syncSend()
+        savePrefs()
+      }
+
+      function parseSendPayload(text, mode = state.sendMode) {
+        if (mode === 'hex') {
+          const clean = String(text ?? '').replace(/\s+/g, '')
+          if (clean.length === 0) return { ok: false, bytes: 0, error: '' }
+          if (!/^[0-9A-Fa-f]+$/.test(clean)) return { ok: false, bytes: 0, error: t('hexInvalidChars') }
+          if (clean.length % 2 !== 0) return { ok: false, bytes: 0, error: t('hexOddLength') }
+          return { ok: true, bytes: clean.length / 2, data: clean.toUpperCase(), encoding: 'hex' }
+        }
+        if (String(text ?? '').length === 0) return { ok: false, bytes: 0, error: '' }
+        const full = text + state.lineEnding
+        return { ok: true, bytes: new TextEncoder().encode(full).length, data: full, encoding: state.encoding }
       }
 
       function syncSend() {
-        const bytes = state.sendText.length === 0 ? 0 : new TextEncoder().encode(state.sendText + state.lineEnding).length
-        refs.send.disabled = !state.connected || state.sendText.length === 0
-        refs.send.textContent = state.sendText.length === 0 ? t('send') : `${t('send')} · ${t('bytes', { count: bytes })}`
+        const parsed = parseSendPayload(state.sendText, state.sendMode)
+        refs.sendError.style.display = parsed.error ? '' : 'none'
+        refs.sendError.textContent = parsed.error || ''
+        refs.send.disabled = !state.connected || !parsed.ok
+        refs.send.textContent = !parsed.ok ? t('send') : `${t('send')} · ${t('bytes', { count: parsed.bytes })}`
         refs.sendText.disabled = !state.connected
+      }
+
+      function syncRecord() {
+        refs.record.disabled = !state.connected
+        refs.record.classList.toggle('is-recording', state.recording)
+        refs.record.textContent = state.recording ? t('recordStop') : t('recordStart')
+        refs.record.title = state.recording ? t('recordActiveHint', { path: state.recordPath }) : t('recordHint')
       }
 
       function syncChips() {
@@ -1172,7 +2377,10 @@ window.__ModuleLoader__.load({
         const offline = state.hub === 'down'
         refs.chip.className = `uart-chip${online ? ' is-online' : offline ? ' is-offline' : ''}`
         refs.chip.title = offline ? t('offlineHint') : ''
-        refs.chip.lastElementChild.textContent = online ? t('online') : offline ? t('offline') : '…'
+        const linkLabel = state.connected && state.activePort
+          ? `${state.activePort}${state.activeBaud ? ` · ${state.activeBaud}` : ''}`
+          : (online ? t('online') : offline ? t('offline') : '…')
+        refs.chip.lastElementChild.textContent = linkLabel
         refs.session.style.display = state.connected ? '' : 'none'
         refs.session.textContent = state.connected ? (state.ownsPort ? t('owned') : t('agentChip')) : ''
         refs.session.title = state.connectionId ?? ''
@@ -1204,7 +2412,14 @@ window.__ModuleLoader__.load({
             ascii: state.asciiWidth,
             showHex: state.showHex,
             showAscii: state.showAscii,
+            showDelta: state.showDelta,
+            sendMode: state.sendMode,
             quick: state.quick,
+            cmdHistory: state.cmdHistory.slice(0, 50),
+            rules: state.rules,
+            fields: state.fields,
+            responder: { enabled: state.responder.enabled, rules: state.responder.rules.map(({ hits, ...rest }) => rest) },
+            plotRegex: state.plotter.regex,
           }))
         } catch {
           /* storage disabled: the layout still works for this session */
@@ -1218,11 +2433,38 @@ window.__ModuleLoader__.load({
           if (Number.isFinite(saved.ascii)) state.asciiWidth = clamp(saved.ascii, 100, 620)
           if (typeof saved.showHex === 'boolean') state.showHex = saved.showHex
           if (typeof saved.showAscii === 'boolean') state.showAscii = saved.showAscii
+          if (typeof saved.showDelta === 'boolean') state.showDelta = saved.showDelta
+          if (saved.sendMode === 'hex' || saved.sendMode === 'text') state.sendMode = saved.sendMode
+          if (typeof saved.plotRegex === 'string') {
+            state.plotter.regex = saved.plotRegex
+            refs.plotRegex.value = saved.plotRegex
+          }
+          if (Array.isArray(saved.rules)) {
+            state.rules = saved.rules.filter((r) => r && typeof r.pattern === 'string').slice(0, 32)
+          }
+          if (Array.isArray(saved.fields)) {
+            state.fields = saved.fields.filter((f) => f && typeof f.name === 'string').slice(0, 32)
+          }
+          if (saved.responder && typeof saved.responder === 'object') {
+            state.responder.enabled = saved.responder.enabled === true
+            if (Array.isArray(saved.responder.rules)) {
+              state.responder.rules = saved.responder.rules
+                .filter((r) => r && typeof r.pattern === 'string')
+                .slice(0, 32)
+                .map((r) => ({ ...r, hits: 0 }))
+            }
+          }
           if (Array.isArray(saved.quick)) {
             state.quick = saved.quick
               .filter((item) => item && typeof item.text === 'string')
               .slice(0, 24)
-              .map((item) => ({ label: String(item.label ?? item.text).slice(0, 40), text: item.text }))
+              .map((item) => ({ label: String(item.label ?? item.text).slice(0, 40), text: item.text, mode: item.mode === 'hex' ? 'hex' : 'text' }))
+          }
+          if (Array.isArray(saved.cmdHistory)) {
+            state.cmdHistory = saved.cmdHistory
+              .filter((item) => item && typeof item.text === 'string')
+              .slice(0, 50)
+              .map((item) => ({ text: item.text, mode: item.mode === 'hex' ? 'hex' : 'text' }))
           }
         } catch {
           /* ignore malformed prefs */
@@ -1233,6 +2475,7 @@ window.__ModuleLoader__.load({
       function applyColumnWidths() {
         refs.body.style.setProperty('--uart-rail-w', `${state.railWidth}px`)
         refs.tape.style.setProperty('--uart-ascii-w', `${state.asciiWidth}px`)
+        refs.tapeCols.style.setProperty('--uart-ascii-w', `${state.asciiWidth}px`)
       }
 
       /**
@@ -1264,6 +2507,22 @@ window.__ModuleLoader__.load({
         refs.hexToggle.classList.toggle('is-off', !state.showHex)
         refs.hexToggle.setAttribute('aria-pressed', state.showHex ? 'true' : 'false')
       }
+
+      function syncDeltaToggle() {
+        refs.deltaToggle.classList.toggle('is-off', !state.showDelta)
+        refs.deltaToggle.setAttribute('aria-pressed', state.showDelta ? 'true' : 'false')
+      }
+
+      /** Click any frame row (outside an active text selection) to inspect its bytes and checksums. */
+      refs.tape.addEventListener('click', (event) => {
+        if (event.target instanceof Element && event.target.closest('.uart-grip-hex')) return
+        const sel = window.getSelection?.()
+        if (sel && sel.toString().length > 0) return
+        const row = event.target instanceof Element ? event.target.closest('.uart-frame') : null
+        if (!row) return
+        const seq = Number(row.getAttribute('data-seq'))
+        if (Number.isFinite(seq) && seq > 0) selectFrame(seq)
+      })
 
       /** Hex-column grips are delegated on the tape, so no per-row listeners are needed. */
       refs.tape.addEventListener('pointerdown', (event) => {
@@ -1314,19 +2573,24 @@ window.__ModuleLoader__.load({
       function notify(notice) {
         if (notice === null) {
           refs.banner.style.display = 'none'
+          refs.toast.style.display = 'none'
           return
         }
-        refs.banner.className = `uart-banner is-${notice.tone ?? 'info'}`
+        if (notice.tone !== 'error') {
+          refs.toast.className = `uart-toast is-${notice.tone ?? 'info'}`
+          refs.toast.textContent = notice.text
+          refs.toast.style.display = ''
+          clearTimeout(refs.toastTimer)
+          refs.toastTimer = setTimeout(() => { refs.toast.style.display = 'none' }, 3200)
+          return
+        }
+        refs.banner.className = 'uart-banner is-error'
         refs.banner.style.display = ''
         refs.banner.textContent = ''
         refs.banner.append(
           el('span', { class: 'uart-banner-text', text: notice.text }),
-          el('button', { class: 'uart-button is-quiet', type: 'button', text: '×', onclick: () => notify(null) }),
+          el('button', { class: 'uart-button is-quiet is-compact', type: 'button', text: '×', onclick: () => { refs.banner.style.display = 'none' } }),
         )
-        if (notice.tone !== 'error') {
-          clearTimeout(refs.bannerTimer)
-          refs.bannerTimer = setTimeout(() => notify(null), 4000)
-        }
       }
 
       // ── orchestrator page ─────────────────────────────────────────────────────────────
@@ -1336,15 +2600,18 @@ window.__ModuleLoader__.load({
 
       function setTab(kind) {
         if (kind === 'orchestrator' && !state.orchestrator.available) return
-        state.tab = ['history', 'orchestrator', 'capture'].includes(kind) ? kind : 'monitor'
+        state.tab = ['plotter', 'history', 'orchestrator', 'capture'].includes(kind) ? kind : 'monitor'
         refs.tabMonitor.classList.toggle('is-active', state.tab === 'monitor')
+        refs.tabPlotter.classList.toggle('is-active', state.tab === 'plotter')
         refs.tabOrchestrator.classList.toggle('is-active', state.tab === 'orchestrator')
         refs.tabHistory.classList.toggle('is-active', state.tab === 'history')
         refs.tabCapture.classList.toggle('is-active', state.tab === 'capture')
         refs.body.style.display = state.tab === 'monitor' ? '' : 'none'
+        plotterBody.style.display = state.tab === 'plotter' ? '' : 'none'
         orchestratorBody.style.display = state.tab === 'orchestrator' ? '' : 'none'
         historyBody.style.display = state.tab === 'history' ? '' : 'none'
         captureBody.style.display = state.tab === 'capture' ? '' : 'none'
+        if (state.tab === 'plotter') { renderPlotLegend(); schedulePlotDraw() }
         if (state.tab === 'orchestrator') refreshOrchestrator()
         if (state.tab === 'history') loadHistory()
       }
@@ -1758,7 +3025,7 @@ window.__ModuleLoader__.load({
 
 
       // ── backend ──────────────────────────────────────────────────────────────
-      async function loadPorts() {
+      async function loadPorts(announce = false) {
         try {
           const data = await readJson('api/ports')
           state.ports = Array.isArray(data?.ports) ? data.ports : []
@@ -1769,11 +3036,31 @@ window.__ModuleLoader__.load({
             state.port = state.ports[0].path
             refs.port.value = state.port
           }
+          if (announce) notify({ tone: 'ok', text: t('portsRefreshed', { count: state.ports.length }) })
         } catch {
           state.hub = 'down'
         }
         syncChips()
         sync()
+      }
+
+      async function syncStatusMeta() {
+        try {
+          const data = await readJson('api/status')
+          const cfg = data?.active?.config
+          state.activePort = cfg?.path ?? ''
+          state.activeBaud = Number(cfg?.baudRate ?? 0)
+          state.recording = Boolean(data?.monitor?.active)
+          state.recordPath = data?.monitor?.logPath ?? ''
+          if (state.connected && state.activePort && !state.port) {
+            state.port = state.activePort
+            refs.port.value = state.activePort
+          }
+          syncChips()
+          syncRecord()
+        } catch {
+          /* ignore transient poll error */
+        }
       }
 
       function openStream(sinceSeq) {
@@ -1831,6 +3118,12 @@ window.__ModuleLoader__.load({
         state.connected = false
         state.connectionId = null
         state.ownsPort = false
+        state.activePort = ''
+        state.activeBaud = 0
+        state.recording = false
+        state.recordPath = ''
+        state.selectedSeq = null
+        renderInspector()
         sync()
       }
 
@@ -1840,8 +3133,11 @@ window.__ModuleLoader__.load({
         state.ownsPort = ownsPort === true
         state.lastSeq = 0
         state.frames = []
+        state.selectedSeq = null
+        state.unseenWhilePaused = 0
         renderTape()
         sync()
+        syncStatusMeta()
         // Replay only the recent tail: a full backlog makes the first paint heavy
         // and the reader does not need history older than the last screenful.
         readJson('api/health')
@@ -1926,25 +3222,77 @@ window.__ModuleLoader__.load({
         renderTape()
       }
 
+      function rememberCmd(text, mode) {
+        const trimmed = String(text ?? '').trim()
+        if (!trimmed) return
+        const first = state.cmdHistory[0]
+        if (first && first.text === trimmed && first.mode === mode) return
+        state.cmdHistory.unshift({ text: trimmed, mode })
+        state.cmdHistory = state.cmdHistory.slice(0, 50)
+        state.cmdHistIdx = -1
+        savePrefs()
+      }
+
       async function send() {
-        if (state.sendText.length === 0) return
+        const parsed = parseSendPayload(state.sendText, state.sendMode)
+        if (!parsed.ok) return
         try {
-          const result = await postJson('api/write', { data: state.sendText + state.lineEnding, encoding: state.encoding })
-          notify({ tone: 'ok', text: t('sent', { count: result?.bytesWritten ?? 0 }) })
+          const result = await postJson('api/write', { data: parsed.data, encoding: parsed.encoding })
+          rememberCmd(state.sendText, state.sendMode)
+          notify({ tone: 'ok', text: t('sent', { count: result?.bytesWritten ?? parsed.bytes }) })
         } catch (error) {
           notify({ tone: 'error', text: t('sendFailed', { reason: errorText(error) }) })
         }
       }
 
       /** Write one string immediately without touching the composer (quick/auto). */
-      async function sendString(text) {
+      async function sendString(text, mode = state.sendMode) {
         if (!state.connected || !text) return false
+        const parsed = parseSendPayload(text, mode)
+        if (!parsed.ok) {
+          if (parsed.error) notify({ tone: 'error', text: parsed.error })
+          return false
+        }
         try {
-          await postJson('api/write', { data: text + state.lineEnding, encoding: state.encoding })
+          await postJson('api/write', { data: parsed.data, encoding: parsed.encoding })
           return true
         } catch (error) {
           notify({ tone: 'error', text: t('sendFailed', { reason: errorText(error) }) })
           return false
+        }
+      }
+
+      async function toggleRecord() {
+        if (!state.connected) {
+          notify({ tone: 'info', text: t('autoNeedsConnection') })
+          return
+        }
+        try {
+          if (!state.recording) {
+            const data = await postJson('api/monitor/start', {})
+            state.recording = true
+            state.recordPath = data?.logPath ?? ''
+            syncRecord()
+            notify({ tone: 'ok', text: t('recordStarted', { path: state.recordPath }) })
+          } else {
+            const data = await postJson('api/monitor/stop', {})
+            const info = data?.result ?? {}
+            state.recording = false
+            state.recordPath = ''
+            syncRecord()
+            notify({ tone: 'info', text: t('recordStopped', { count: info.messageCount ?? 0, path: info.logPath ?? '' }) })
+          }
+        } catch (error) {
+          notify({ tone: 'error', text: t('recordFailed', { reason: errorText(error) }) })
+        }
+      }
+
+      async function exportHtmlReport() {
+        try {
+          const data = await postJson('api/visualize', { kind: 'timeline', title: `UART ${state.activePort || 'Timeline'}`, limit: 500 })
+          notify({ tone: 'ok', text: t('htmlExported', { path: data?.htmlPath ?? '' }) })
+        } catch (error) {
+          notify({ tone: 'error', text: t('exportFailed', { reason: errorText(error) }) })
         }
       }
 
@@ -2063,13 +3411,14 @@ window.__ModuleLoader__.load({
           refs.quickBar.append(el('span', { class: 'uart-hint', text: t('quickEmpty') }))
         }
         for (const [index, item] of state.quick.entries()) {
+          const isHex = item.mode === 'hex'
           const chip = el('button', {
             class: 'uart-quick-chip',
             type: 'button',
-            title: item.text,
+            title: `${isHex ? '[HEX] ' : ''}${item.text}`,
             disabled: !state.connected,
-            onclick: () => { sendString(item.text) },
-          }, el('span', { text: item.label }))
+            onclick: () => { sendString(item.text, item.mode ?? 'text') },
+          }, isHex ? el('span', { class: 'uart-quick-tag', text: 'HEX' }) : null, el('span', { text: item.label }))
           chip.append(el('span', {
             class: 'uart-quick-x',
             text: '×',
@@ -2277,24 +3626,38 @@ window.__ModuleLoader__.load({
       loadPrefs()
       refs.ascii.checked = state.showAscii
       syncHexToggle()
+      syncDeltaToggle()
+      setSendMode(state.sendMode)
       applyColumnWidths()
       observeSize()
-      window.addEventListener('keydown', (event) => {
+      const onKeyDown = (event) => {
         if ((event.ctrlKey || event.metaKey) && String(event.key).toLowerCase() === 'f') {
+          if (state.tab !== 'monitor' || !root.isConnected) return
           event.preventDefault()
           refs.searchInput.focus()
           refs.searchInput.select()
         }
-      })
+      }
+      window.addEventListener('keydown', onKeyDown)
       bindGrip(
         refs.railGrip,
         () => state.railWidth,
         (width) => { state.railWidth = clamp(width, 190, 460); applyColumnWidths() },
       )
 
+      const onDocClick = (event) => {
+        for (const menu of root.querySelectorAll('details.uart-menu[open]')) {
+          if (!(event.target instanceof Node) || !menu.contains(event.target) || event.target.closest('.uart-menu-pop button')) {
+            menu.removeAttribute('open')
+          }
+        }
+      }
+      document.addEventListener('click', onDocClick)
+
       renderTape()
       renderTelemetry()
       renderQuick()
+      syncDrawerButtons()
       syncAuto()
       sync()
       loadPorts()
@@ -2302,7 +3665,6 @@ window.__ModuleLoader__.load({
       loadOrchestrator()
       state.timer = setInterval(() => attachIfNeeded(), 1500)
       state.orchestrator.timer = setInterval(() => { if (state.tab === 'orchestrator') refreshOrchestrator() }, 3000)
-      // One tick per second: slide the 60s window and repaint the strip.
       state.rateTimer = setInterval(() => {
         state.rate.push(0)
         state.rate.shift()
@@ -2311,18 +3673,24 @@ window.__ModuleLoader__.load({
 
       return {
         destroy() {
+          stopAuto()
+          clearResponderTimers()
           clearInterval(state.timer)
           clearInterval(state.orchestrator.timer)
           clearInterval(state.rateTimer)
           clearTimeout(refs.bannerTimer)
+          clearTimeout(refs.toastTimer)
+          clearTimeout(state.history.timer)
+          window.removeEventListener('keydown', onKeyDown)
+          document.removeEventListener('click', onDocClick)
           if (sizeObserver !== null) sizeObserver.disconnect()
           if (flushScheduled) cancelAnimationFrame(flushHandle)
+          if (state.plotter.raf) cancelAnimationFrame(state.plotter.raf)
           flushScheduled = false
           pendingFrames.length = 0
           closeStream()
           root.textContent = ''
-          root.classList.remove('uart-root')
-          root.classList.remove('is-embedded')
+          root.classList.remove('uart-root', 'is-embedded', 'is-narrow', 'is-tight', 'is-tiny', 'is-short', 'is-resizing')
         },
       }
     }
@@ -2507,7 +3875,7 @@ window.__ModuleLoader__.load({
       tallyRx: 'RX {count}',
       tallyTx: 'TX {count}',
       tallyHint: '本次会话累计接收 / 发送的帧数',
-      rateHint: '最近 5 秒的平均帧率；折线是最近 60 秒的走势',
+      rateHint: '最近 5 秒的平均帧率',
       orchestratorCommands: '命令',
       orchestratorCommandsCount: '{count} 条',
       orchestratorNoProfile: '没有可用的编排配置',
@@ -2525,6 +3893,87 @@ window.__ModuleLoader__.load({
       orchestratorLabelFrames: '帧',
       orchestratorLabelNoise: '噪声',
       orchestratorFramesValue: '解析 {parsed} · 发送 {sent}',
+      refreshPorts: '重新扫描串口',
+      portsRefreshed: '已扫描到 {count} 个串口',
+      liveTag: '实时',
+      toggleDelta: '切换时间戳 / 帧间隔 (Δt)',
+      recordStart: '录制日志',
+      recordStop: '● 停止录制',
+      recordHint: '把收发帧持续写入本地 .log 文件',
+      recordActiveHint: '正在写入：{path}',
+      recordStarted: '已开始录制日志：{path}',
+      recordStopped: '录制已停止：{count} 条消息已写入 {path}',
+      recordFailed: '录制失败：{reason}',
+      exportHtml: 'HTML 报告',
+      exportHtmlHint: '生成独立的时间线 HTML 分析报告',
+      htmlExported: 'HTML 报告已写入：{path}',
+      copyHex: '复制 HEX',
+      copyText: '复制文本',
+      close: '关闭',
+      jumpBottom: '↓ 回到底部',
+      jumpBottomNew: '↓ {count} 条新帧',
+      sendModeText: '文本',
+      sendHexPlaceholder: '输入十六进制字节，例如 AA 55 01 0D…',
+      hexInvalidChars: '仅允许 0-9 / A-F 十六进制字符',
+      hexOddLength: 'HEX 字节需为偶数位',
+      tabPlotter: '波形',
+      sectionMacros: '复位与烧录宏',
+      macroRtsReset: '硬件复位',
+      macroRtsResetHint: 'RTS 脉冲 100ms 复位目标板',
+      macroEsp32: 'ESP32 下载',
+      macroEsp32Hint: 'EN/IO0 时序进入 ESP32 Bootloader',
+      macroStm32: 'STM32 ISP',
+      macroStm32Hint: '拉高 Boot0 (DTR) 并触发 RTS 复位',
+      macroBreakWake: 'Break 唤醒',
+      macroBreakWakeHint: '发送 60ms TX Break 唤醒低功耗 MCU',
+      macroDone: '已执行：{name}',
+      rulesBtn: '规则',
+      rulesHint: '行着色、静音折叠与二进制字段解码规则',
+      rulesDrawerTitle: '规则与协议字段解码',
+      rulesSectionHighlight: '行高亮 / 静音规则',
+      rulesSectionFields: '二进制帧字段解码（点击帧查看）',
+      rulePatternPlaceholder: '正则 / 文本 / HEX…',
+      ruleRed: '标红',
+      ruleAmber: '标黄',
+      ruleGreen: '标绿',
+      ruleBlue: '标蓝',
+      ruleMute: '静音折叠',
+      fieldNamePlaceholder: '字段名',
+      fieldHeaderPlaceholder: '帧头HEX(选)',
+      fieldOffset: '起始字节偏移',
+      fieldScale: '缩放系数',
+      fieldUnitPlaceholder: '单位',
+      fieldsLabel: '字段',
+      fieldsEmptyHint: '添加偏移与类型（如 off=2 u16le ×0.01 V），点击任意帧即自动解码。',
+      responderBtn: '自动应答',
+      responderHint: '收到匹配 RX 帧时自动延迟回复（支持 {CRC16}/{SUM8}）',
+      responderDrawerTitle: '自动应答 / 虚拟对端',
+      responderMaster: '启用自动应答',
+      responderTemplateHint: 'HEX 回复末尾支持 {CRC16} / {SUM8} / {XOR8}',
+      respMatchPlaceholder: '匹配 RX…',
+      respReplyPlaceholder: '回复内容（如 OK\\r\\n 或 AA5500 {CRC16}）',
+      respDelay: '延迟(ms)',
+      responderEmpty: '还没有应答规则。添加一条即可模拟对端自动回复。',
+      moreMenu: '更多 ▾',
+      addMark: '+ 书签',
+      addMarkHint: '在日志流当前位置插入时间线书签',
+      markPrompt: '书签说明',
+      markDefault: '事件标记',
+      markAdded: '已插入时间线书签',
+      bookmark: '☆ 标星',
+      bookmarked: '★ 已标星',
+      bookmarkPrompt: '为这一帧添加备注（可留空）',
+      bookmarkNote: '备注',
+      copyAgent: '发给 Agent',
+      copyAgentHint: '复制带上下文与校验和的 Markdown 诊断片段',
+      plotRegexPlaceholder: '自动识别 KEY=VAL 或 CSV（可填自定义正则）',
+      plotRegexHint: '留空自动解析 TEMP=27.4 / ch0:12 / 逗号分隔数值；也可输入含捕获组的正则',
+      plotPoints: '{count} 点',
+      plotPause: '暂停',
+      plotResume: '继续',
+      plotLegendEmpty: '等待带数值的 RX 帧（如 TEMP=27.4C VDD=3.30V 或 12.3,45.6）…',
+      plotEmptyTitle: '等待波形数据',
+      plotEmptyBody: '连接串口后，包含 KEY=VALUE、KEY:VALUE 或逗号分隔数值的 RX 帧会自动绘制成实时多通道曲线。',
     }
 
     const EN = {
@@ -2694,13 +4143,13 @@ window.__ModuleLoader__.load({
       tallyRx: 'RX {count}',
       tallyTx: 'TX {count}',
       tallyHint: 'Frames received / sent in this session',
-      rateHint: 'Average frame rate over the last 5 s; the line is the last 60 s',
+      rateHint: 'Average frame rate over the last 5 s',
       orchestratorCommands: 'Commands',
       orchestratorCommandsCount: '{count} commands',
       orchestratorNoProfile: 'No Orchestrator profile is available',
       orchestratorRunOne: 'Run',
       orchestratorEmpty: 'No results yet',
-      orchestratorEmptyBody: 'Connect a Orchestrator and run the smoke test, or run a single command below.',
+      orchestratorEmptyBody: 'Connect an Orchestrator and run the smoke test, or run a single command below.',
       orchestratorWaiting: 'Running — results appear as each step finishes…',
       orchestratorSummary: 'PASS {passed} · FAIL {failed} · {ms}ms',
       orchestratorSmokeDone: 'Smoke passed: PASS {passed} / FAIL {failed} ({elapsedMs}ms)',
@@ -2712,174 +4161,420 @@ window.__ModuleLoader__.load({
       orchestratorLabelFrames: 'Frames',
       orchestratorLabelNoise: 'Noise',
       orchestratorFramesValue: '{parsed} parsed · {sent} sent',
+      refreshPorts: 'Rescan serial ports',
+      portsRefreshed: 'Found {count} serial port(s)',
+      liveTag: 'Live',
+      toggleDelta: 'Toggle timestamp / inter-frame delta (Δt)',
+      recordStart: 'Record log',
+      recordStop: '● Stop log',
+      recordHint: 'Stream frames into a local .log file',
+      recordActiveHint: 'Recording to: {path}',
+      recordStarted: 'Recording log: {path}',
+      recordStopped: 'Log saved: {count} message(s) in {path}',
+      recordFailed: 'Recording failed: {reason}',
+      exportHtml: 'HTML report',
+      exportHtmlHint: 'Write a standalone HTML timeline report',
+      htmlExported: 'HTML report written: {path}',
+      copyHex: 'Copy HEX',
+      copyText: 'Copy text',
+      close: 'Close',
+      jumpBottom: '↓ Latest',
+      jumpBottomNew: '↓ {count} new',
+      sendModeText: 'Text',
+      sendHexPlaceholder: 'Enter hex bytes, e.g. AA 55 01 0D…',
+      hexInvalidChars: 'Only 0-9 / A-F hex digits allowed',
+      hexOddLength: 'HEX payload must have even digits',
+      tabPlotter: 'Plotter',
+      sectionMacros: 'Reset & boot macros',
+      macroRtsReset: 'HW Reset',
+      macroRtsResetHint: '100ms RTS pulse to reset target',
+      macroEsp32: 'ESP32 Boot',
+      macroEsp32Hint: 'DTR/RTS bootloader entry sequence for ESP32',
+      macroStm32: 'STM32 ISP',
+      macroStm32Hint: 'Assert Boot0 (DTR) and pulse RTS reset',
+      macroBreakWake: 'Break Wake',
+      macroBreakWakeHint: 'Send 60ms TX Break pulse for low-power wake',
+      macroDone: 'Executed: {name}',
+      rulesBtn: 'Rules',
+      rulesHint: 'Row highlighting, muting, and binary field dissector',
+      rulesDrawerTitle: 'Rules & field dissector',
+      rulesSectionHighlight: 'Highlight / mute rules',
+      rulesSectionFields: 'Binary field dissector (shown in Frame Inspector)',
+      rulePatternPlaceholder: 'Regex / text / HEX…',
+      ruleRed: 'Red',
+      ruleAmber: 'Amber',
+      ruleGreen: 'Green',
+      ruleBlue: 'Blue',
+      ruleMute: 'Mute',
+      fieldNamePlaceholder: 'Field name',
+      fieldHeaderPlaceholder: 'Header HEX',
+      fieldOffset: 'Byte offset',
+      fieldScale: 'Scale factor',
+      fieldUnitPlaceholder: 'Unit',
+      fieldsLabel: 'Fields',
+      fieldsEmptyHint: 'Add offset & type (e.g. off=2 u16le ×0.01 V) to decode clicked frames.',
+      responderBtn: 'Auto-reply',
+      responderHint: 'Automatically reply to matched RX frames ({CRC16}/{SUM8} supported)',
+      responderDrawerTitle: 'Auto-responder / mock peer',
+      responderMaster: 'Enable auto-reply',
+      responderTemplateHint: 'HEX replies support trailing {CRC16} / {SUM8} / {XOR8}',
+      respMatchPlaceholder: 'Match RX…',
+      respReplyPlaceholder: 'Reply (e.g. OK\\r\\n or AA5500 {CRC16})',
+      respDelay: 'Delay (ms)',
+      responderEmpty: 'No auto-reply rules yet. Add one to mock a peer device.',
+      moreMenu: 'More ▾',
+      addMark: '+ Mark',
+      addMarkHint: 'Insert a timeline bookmark divider at the end of the tape',
+      markPrompt: 'Bookmark label',
+      markDefault: 'Marker',
+      markAdded: 'Timeline bookmark added',
+      bookmark: '☆ Star',
+      bookmarked: '★ Starred',
+      bookmarkPrompt: 'Optional note for this frame',
+      bookmarkNote: 'Note',
+      copyAgent: 'Copy for Agent',
+      copyAgentHint: 'Copy a Markdown diagnostic snippet with context and checksums',
+      plotRegexPlaceholder: 'Auto KEY=VAL / CSV (or enter custom regex)',
+      plotRegexHint: 'Leave empty to auto-parse TEMP=27.4 / ch0:12 / CSV numbers, or provide a regex with capture groups',
+      plotPoints: '{count} pts',
+      plotPause: 'Pause',
+      plotResume: 'Resume',
+      plotLegendEmpty: 'Waiting for numeric RX frames (e.g. TEMP=27.4C VDD=3.30V or 12.3,45.6)…',
+      plotEmptyTitle: 'Waiting for numeric data',
+      plotEmptyBody: 'RX frames containing KEY=VALUE, KEY:VALUE, or comma-separated numbers are plotted automatically in real time.',
     }
 
     const CSS = `
     .uart-root {
-      /* Clean-surface palette: white cards on the host background, separation comes
-         from a 1px border + 1px shadow, NOT from tinting every layer grey. */
+      /* Native desktop workbench palette: inherit only the host's base paper and
+         primary ink so light/dark DSH themes adapt automatically, while deriving
+         sidebar tints, borders, and secondary inks via color-mix so ultra-faint
+         host border tokens never erase layout boundaries. */
       --uart-bg: var(--dsw-alias-bg-base, #ffffff);
       --uart-surface: var(--dsw-alias-bg-layer-1, #ffffff);
-      --uart-surface-2: var(--dsw-alias-bg-layer-2, #f4f5f7);
-      --uart-border: var(--dsw-alias-border-l1, #e4e6eb);
-      --uart-border-strong: var(--dsw-alias-border-l2, #d3d7de);
-      --uart-text: var(--dsw-alias-label-primary, #1b1d22);
-      /* Derive secondary/tertiary ink from primary text instead of trusting a
-         host token whose contrast may be very low on light backgrounds. */
-      --uart-ink-2: color-mix(in srgb, var(--uart-text) 76%, var(--uart-bg));
-      --uart-ink-3: color-mix(in srgb, var(--uart-text) 56%, var(--uart-bg));
+      --uart-text: var(--dsw-alias-label-primary, #18181b);
+      --uart-ink-strong: var(--uart-text);
+      --uart-sidebar: color-mix(in srgb, var(--uart-text) 3.5%, var(--uart-surface));
+      --uart-surface-2: color-mix(in srgb, var(--uart-text) 6.5%, var(--uart-surface));
+      --uart-hover: color-mix(in srgb, var(--uart-text) 6%, transparent);
+      --uart-border: color-mix(in srgb, var(--uart-text) 14%, var(--uart-surface));
+      --uart-border-strong: color-mix(in srgb, var(--uart-text) 24%, var(--uart-surface));
+      --uart-ink-2: color-mix(in srgb, var(--uart-text) 68%, var(--uart-surface));
+      --uart-ink-3: color-mix(in srgb, var(--uart-text) 48%, var(--uart-surface));
       --uart-text-2: var(--uart-ink-2);
-      --uart-brand: var(--dsw-alias-brand-primary, #1f6feb);
-      --uart-ok: var(--dsw-alias-state-success-primary, #16a34a);
-      --uart-err: var(--dsw-alias-state-error-primary, #dc2626);
-      --uart-warn: var(--dsw-alias-state-warn-primary, #b45309);
+      --uart-brand: #2563eb;
+      --uart-on-brand: #ffffff;
+      --uart-accent: var(--uart-brand);
+      --uart-ok: #16a34a;
+      --uart-err: #dc2626;
+      --uart-error: var(--uart-err);
+      --uart-warn: #d97706;
       --uart-tx: var(--uart-brand);
       --uart-rx: var(--uart-ok);
       --uart-danger: var(--uart-err);
+      --uart-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+      position: relative;
       display: flex; flex-direction: column;
-      /* A DSH panel or floating window may be a shrink-to-fit flex child, so the
-         host's viewport width is NOT our width. Claim the full inline size and
-         allow shrinking; all responsive decisions below use ResizeObserver on this
-         element, never a viewport media query. */
       width: 100%; min-width: 0;
       height: 100%; min-height: 0; box-sizing: border-box;
       overflow: hidden;
-      padding: 18px 20px 14px;
-      gap: 14px;
+      padding: 0; gap: 0;
       background: var(--uart-bg);
       color: var(--uart-text);
-      font: 12px/1.5 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      font: 12px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      -webkit-font-smoothing: antialiased;
     }
     @media (prefers-color-scheme: dark) {
       .uart-root {
-        --uart-bg: var(--dsw-alias-bg-base, #151517);
-        --uart-surface: var(--dsw-alias-bg-layer-1, #1c1d21);
-        --uart-surface-2: var(--dsw-alias-bg-layer-2, #23242a);
-        --uart-border: var(--dsw-alias-border-l1, #2b2d33);
-        --uart-border-strong: var(--dsw-alias-border-l2, #3a3d45);
-        --uart-text: var(--dsw-alias-label-primary, #e8eaee);
-        --uart-ink-2: color-mix(in srgb, var(--uart-text) 80%, var(--uart-bg));
-        --uart-ink-3: color-mix(in srgb, var(--uart-text) 60%, var(--uart-bg));
-        --uart-brand: var(--dsw-alias-brand-primary, #6ea8fe);
-        --uart-ok: var(--dsw-alias-state-success-primary, #3ecf8e);
-        --uart-err: var(--dsw-alias-state-error-primary, #ff6b6b);
-        --uart-warn: var(--dsw-alias-state-warn-primary, #f59e0b);
+        --uart-bg: var(--dsw-alias-bg-base, #111214);
+        --uart-surface: var(--dsw-alias-bg-layer-1, #111214);
+        --uart-text: var(--dsw-alias-label-primary, #ededef);
+        --uart-ink-strong: var(--uart-text);
+        --uart-sidebar: color-mix(in srgb, var(--uart-text) 4%, var(--uart-surface));
+        --uart-surface-2: color-mix(in srgb, var(--uart-text) 8%, var(--uart-surface));
+        --uart-hover: color-mix(in srgb, var(--uart-text) 6%, transparent);
+        --uart-border: color-mix(in srgb, var(--uart-text) 14%, var(--uart-surface));
+        --uart-border-strong: color-mix(in srgb, var(--uart-text) 24%, var(--uart-surface));
+        --uart-ink-2: color-mix(in srgb, var(--uart-text) 72%, var(--uart-surface));
+        --uart-ink-3: color-mix(in srgb, var(--uart-text) 50%, var(--uart-surface));
+        --uart-brand: #3b82f6;
+        --uart-on-brand: #ffffff;
+        --uart-ok: #22c55e;
+        --uart-err: #f87171;
+        --uart-warn: #f59e0b;
       }
     }
     .uart-root *, .uart-root *::before, .uart-root *::after { box-sizing: border-box; }
-    .uart-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
-    .uart-root.is-embedded { padding: 10px 12px 8px; gap: 10px; }
+
+    /* ── Top workbench bar ──────────────────────────────────────────────────── */
+    .uart-header {
+      display: flex; align-items: stretch; gap: 16px;
+      height: 40px; padding: 0 14px; flex: none;
+      border-bottom: 1px solid var(--uart-border);
+      background: var(--uart-surface);
+    }
+    .uart-root.is-embedded .uart-header { height: 36px; padding: 0 10px; gap: 10px; }
     .uart-root.is-embedded .uart-heading { display: none; }
-    .uart-heading { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-    .uart-title { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
-    .uart-intro { margin: 0; color: var(--uart-text-2); font-size: 12px; }
-    .uart-head-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .uart-heading { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .uart-title {
+      margin: 0; font-size: 13px; font-weight: 600;
+      letter-spacing: -0.01em; line-height: 1; white-space: nowrap;
+      color: var(--uart-text);
+    }
+    .uart-tabs {
+      display: inline-flex; align-items: stretch; gap: 2px;
+      margin-bottom: -1px;
+    }
+    .uart-tab {
+      position: relative; display: inline-flex; align-items: center;
+      padding: 0 10px; border: 0; border-bottom: 2px solid transparent;
+      background: transparent; color: var(--uart-text-2);
+      font: inherit; font-size: 12px; font-weight: 500;
+      cursor: pointer; white-space: nowrap;
+      transition: color .12s ease, border-color .12s ease;
+    }
+    .uart-tab:hover:not(.is-active) { color: var(--uart-text); }
+    .uart-tab.is-active {
+      color: var(--uart-text); font-weight: 600;
+      border-bottom-color: var(--uart-text);
+    }
+    .uart-head-actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
     .uart-chip {
       display: inline-flex; align-items: center; gap: 6px;
-      height: 24px; padding: 0 10px;
-      border-radius: 999px;
-      border: 1px solid var(--uart-border);
-      background: var(--uart-surface-2);
+      height: 22px; padding: 0 2px;
+      border: 0; background: transparent;
       color: var(--uart-text-2);
-      font-size: 11px; font-weight: 500; white-space: nowrap;
+      font-size: 11.5px; font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap;
     }
-    .uart-chip.is-online { color: var(--uart-ok); border-color: color-mix(in srgb, var(--uart-ok) 35%, transparent); background: color-mix(in srgb, var(--uart-ok) 10%, transparent); }
-    .uart-chip.is-offline { color: var(--uart-danger); border-color: color-mix(in srgb, var(--uart-danger) 35%, transparent); background: color-mix(in srgb, var(--uart-danger) 8%, transparent); }
-    .uart-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
-    .uart-chip.is-online .uart-dot { box-shadow: 0 0 0 2px color-mix(in srgb, var(--uart-ok) 22%, transparent); }
-    /* One explicit grid row: height comes from .uart-body, never from its content.
-       Without this the tape grew with every received frame and pushed the send box
-       out of the root (which clips overflow), so the 发送 button disappeared. */
+    .uart-chip.is-online { color: var(--uart-text); }
+    .uart-chip.is-offline { color: var(--uart-danger); }
+    .uart-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--uart-ink-3); flex: none; }
+    .uart-chip.is-online .uart-dot { background: var(--uart-ok); }
+    .uart-chip.is-offline .uart-dot { background: var(--uart-danger); }
+    .uart-link {
+      border: 0; background: transparent; padding: 2px 4px; border-radius: 4px;
+      color: var(--uart-text-2); font: inherit; font-size: 11.5px;
+      cursor: pointer; text-decoration: none; white-space: nowrap;
+      transition: color .12s ease, background-color .12s ease;
+    }
+    .uart-link:hover { color: var(--uart-text); background: var(--uart-hover); }
+
+    /* ── Split-pane workbench body ──────────────────────────────────────────── */
     .uart-body {
       flex: 1 1 auto; min-height: 0; min-width: 0;
-      display: grid; grid-template-columns: 248px minmax(0, 1fr);
+      display: grid; grid-template-columns: 236px minmax(0, 1fr);
       grid-template-rows: minmax(0, 1fr);
-      gap: 14px; overflow: hidden;
+      gap: 0; overflow: hidden;
+      --uart-rail-w: 236px;
     }
-    .uart-main { display: flex; flex-direction: column; gap: 14px; min-width: 0; min-height: 0; overflow: hidden; }
+    .uart-body.is-monitor { grid-template-columns: var(--uart-rail-w) 1px minmax(0, 1fr); }
+    .uart-main { display: flex; flex-direction: column; gap: 0; min-width: 0; min-height: 0; overflow: hidden; background: var(--uart-surface); }
     .uart-card {
       display: flex; flex-direction: column;
-      min-height: 0;
-      border: 1px solid var(--uart-border-strong);
-      border-radius: 12px;
+      min-height: 0; border: 0; border-radius: 0;
       background: var(--uart-surface);
-      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
     }
-    .uart-rail { padding: 14px; gap: 14px; overflow: auto; }
-    /* The parameter card must never be squeezed by its container: if the host is
-       short, the BODY scrolls and the card keeps its natural height. Without this a
-       flex-shrunk rail cut the "高级参数" row in half. */
-    .uart-rail { flex: none; min-height: max-content; }
-    .uart-tape-card { flex: 1 1 0; min-height: 0; overflow: hidden; }
-    .uart-send-card { flex: none; padding: 12px; gap: 8px; }
-    .uart-group { display: flex; flex-direction: column; gap: 10px; }
+
+    /* ── Left connection & signal sidebar ───────────────────────────────────── */
+    .uart-rail {
+      padding: 14px 12px; gap: 16px;
+      overflow-y: auto; overflow-x: hidden;
+      background: var(--uart-sidebar);
+      border-top: 2px solid transparent;
+      transition: border-top-color .18s ease;
+      flex: none; min-height: 0;
+    }
+    .uart-rail.is-connected { border-top-color: var(--uart-ok); }
+    .uart-rail.is-agent-held { border-top-color: var(--uart-warn); }
+    .uart-group { display: flex; flex-direction: column; gap: 8px; }
+    .uart-group + .uart-group { padding-top: 14px; border-top: 1px solid var(--uart-border); }
     .uart-group-title {
       margin: 0; font-size: 10.5px; font-weight: 600;
-      letter-spacing: 0.06em; text-transform: uppercase;
-      color: var(--uart-text-2);
+      letter-spacing: 0.04em; text-transform: uppercase;
+      color: var(--uart-ink-3);
+    }
+    .uart-sub-title { margin-top: 6px; }
+    .uart-port-input-row { display: flex; align-items: center; gap: 4px; }
+    .uart-port-refresh {
+      width: 28px; height: 28px; padding: 0; flex: none; font-size: 13px;
+      border: 1px solid var(--uart-border); background: var(--uart-surface); border-radius: 6px;
+    }
+    .uart-port-refresh:hover:not(:disabled) { border-color: var(--uart-border-strong); background: var(--uart-hover); }
+    .uart-label-row { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+    .uart-live-tag {
+      font-size: 9.5px; font-weight: 600; line-height: 1; padding: 2px 4px; border-radius: 3px;
+      color: var(--uart-ok);
+      background: color-mix(in srgb, var(--uart-ok) 12%, transparent);
     }
     .uart-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
     .uart-row2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
     .uart-label { color: var(--uart-text-2); font-size: 11px; font-weight: 500; }
+
+    /* ── Form controls & tactile buttons ────────────────────────────────────── */
     .uart-input, .uart-select {
-      width: 100%; min-width: 0; height: 30px; padding: 0 8px;
+      width: 100%; min-width: 0; height: 28px; padding: 0 8px;
       border: 1px solid var(--uart-border);
-      border-radius: 7px;
-      background: var(--uart-bg);
+      border-radius: 6px;
+      background: var(--uart-surface);
       color: var(--uart-text);
       font: inherit; font-size: 12px;
+      transition: border-color .12s ease;
     }
     .uart-select { padding-right: 4px; cursor: pointer; }
     .uart-input::placeholder { color: var(--uart-ink-3); opacity: 1; }
     .uart-input:hover:not(:disabled), .uart-select:hover:not(:disabled) { border-color: var(--uart-border-strong); }
-    .uart-input:disabled, .uart-select:disabled { opacity: 0.55; cursor: default; }
-    .uart-input:focus-visible, .uart-select:focus-visible, .uart-textarea:focus-visible, .uart-button:focus-visible, .uart-seg-button:focus-visible, .uart-link:focus-visible, .uart-summary:focus-visible {
-      outline: 2px solid var(--uart-brand); outline-offset: 1px;
+    .uart-input:disabled, .uart-select:disabled { opacity: 0.52; cursor: default; }
+    .uart-input:focus-visible, .uart-select:focus-visible, .uart-textarea:focus-visible,
+    .uart-button:focus-visible, .uart-seg-button:focus-visible, .uart-link:focus-visible,
+    .uart-summary:focus-visible, .uart-tab:focus-visible {
+      outline: 2px solid var(--uart-brand); outline-offset: -1px;
     }
-    .uart-advanced { display: flex; flex-direction: column; gap: 8px; }
-    .uart-summary { width: fit-content; list-style: none; cursor: pointer; color: var(--uart-text-2); font-size: 11px; font-weight: 500; user-select: none; }
+    .uart-advanced { display: flex; flex-direction: column; gap: 6px; }
+    .uart-summary {
+      width: fit-content; list-style: none; cursor: pointer;
+      color: var(--uart-text-2); font-size: 11px; font-weight: 500; user-select: none;
+    }
     .uart-summary::-webkit-details-marker { display: none; }
     .uart-summary::before { content: '›'; display: inline-block; width: 12px; transition: transform .12s ease; }
     .uart-advanced[open] .uart-summary::before { transform: rotate(90deg); }
     .uart-summary:hover { color: var(--uart-text); }
+
     .uart-button {
-      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-      height: 28px; padding: 0 12px;
-      border-radius: 8px;
-      border: 1px solid var(--uart-border-strong);
-      background: var(--uart-bg);
+      display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+      height: 28px; padding: 0 10px;
+      border-radius: 6px;
+      border: 1px solid var(--uart-border);
+      background: var(--uart-surface);
       color: var(--uart-text);
       font: inherit; font-size: 12px; font-weight: 500;
       white-space: nowrap; cursor: pointer;
-      transition: background-color .12s ease, border-color .12s ease, opacity .12s ease;
+      transition: background-color .12s ease, border-color .12s ease, color .12s ease, opacity .12s ease;
     }
-    .uart-button:hover:not(:disabled) { background: var(--uart-surface-2); }
-    .uart-button:disabled { opacity: 0.45; cursor: default; }
-    .uart-button.is-primary { height: 32px; background: var(--uart-brand); border-color: var(--uart-brand); color: var(--uart-bg); font-weight: 600; }
+    .uart-button:hover:not(:disabled) { background: var(--uart-surface-2); border-color: var(--uart-border-strong); }
+    .uart-button:disabled { opacity: 0.54; cursor: default; }
+    .uart-button.is-primary {
+      height: 30px; background: var(--uart-brand); border-color: var(--uart-brand);
+      color: var(--uart-on-brand); font-weight: 600;
+    }
+    .uart-button.is-primary:disabled { opacity: 0.45; }
     .uart-button.is-primary:hover:not(:disabled) { filter: brightness(1.06); }
     .uart-button.is-block { width: 100%; }
+    .uart-button.is-compact { height: 24px; padding: 0 8px; font-size: 11.5px; border-radius: 5px; }
     .uart-button.is-quiet { border-color: transparent; background: transparent; color: var(--uart-text-2); }
-    .uart-button.is-quiet:hover:not(:disabled) { background: var(--uart-surface-2); color: var(--uart-text); }
+    .uart-button.is-quiet:hover:not(:disabled) { background: var(--uart-hover); color: var(--uart-text); border-color: transparent; }
+    .uart-button.is-active-soft {
+      background: var(--uart-surface-2); color: var(--uart-text);
+      border-color: var(--uart-border); font-weight: 600;
+    }
+    .uart-button.is-starred { color: var(--uart-warn); font-weight: 600; }
+    .uart-button.is-danger-hover:hover:not(:disabled) { background: color-mix(in srgb, var(--uart-danger) 10%, transparent); color: var(--uart-danger); }
     .uart-button.is-danger { border-color: transparent; background: transparent; color: var(--uart-danger); }
     .uart-button.is-danger:hover:not(:disabled) { background: color-mix(in srgb, var(--uart-danger) 10%, transparent); }
-    .uart-link { border: 0; background: transparent; padding: 0 2px; color: var(--uart-text-2); font: inherit; font-size: 11px; cursor: pointer; text-decoration: none; white-space: nowrap; }
-    .uart-link:hover { color: var(--uart-text); }
-    .uart-seg { display: inline-flex; border: 1px solid var(--uart-border); border-radius: 7px; overflow: hidden; }
-    .uart-seg-button { height: 24px; min-width: 30px; padding: 0 8px; border: 0; background: var(--uart-bg); color: var(--uart-text-2); font: inherit; font-size: 11px; font-weight: 600; cursor: pointer; }
+
+    /* Hardware switches & segmented controls: graphite ink, never blue noise */
+    .uart-seg {
+      display: inline-flex; border: 1px solid var(--uart-border);
+      border-radius: 6px; overflow: hidden; background: var(--uart-surface);
+    }
+    .uart-seg-button {
+      height: 24px; min-width: 30px; padding: 0 8px; border: 0;
+      background: transparent; color: var(--uart-text-2);
+      font: inherit; font-size: 11px; font-weight: 600; cursor: pointer;
+      transition: background-color .12s ease, color .12s ease;
+    }
     .uart-seg-button + .uart-seg-button { border-left: 1px solid var(--uart-border); }
-    .uart-seg-button:hover:not(:disabled) { color: var(--uart-text); }
-    .uart-seg-button:disabled { opacity: .45; cursor: default; }
+    .uart-seg-button.is-active { background: var(--uart-ink-strong); color: var(--uart-bg); }
+    .uart-seg-button:hover:not(:disabled):not(.is-active) { background: var(--uart-hover); color: var(--uart-text); }
+    .uart-seg-button:disabled { opacity: .42; cursor: default; }
     .uart-signal-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .uart-signal-name { font-size: 11px; font-weight: 600; letter-spacing: .04em; color: var(--uart-text-2); }
-    .uart-tape-head { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px 7px; border-bottom: 1px solid var(--uart-border); background: transparent; }
-    .uart-tape-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .uart-signal-name { font-size: 11px; font-weight: 600; letter-spacing: .04em; color: var(--uart-text-2); font-family: var(--uart-mono); }
+    .uart-macro-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 5px; }
+    .uart-macro-btn { font-size: 11px; padding: 0 6px; height: 25px; overflow: hidden; text-overflow: ellipsis; }
+
+    /* ── Monitor tape toolbar, menu & collapsible drawer ────────────────────── */
+    .uart-tape-card { flex: 1 1 0; min-height: 0; overflow: hidden; }
+    .uart-tape-head {
+      position: relative; z-index: 5;
+      display: flex; flex-direction: column; gap: 5px;
+      padding: 7px 14px 6px;
+      border-bottom: 1px solid var(--uart-border);
+      background: var(--uart-surface);
+    }
+    .uart-tape-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .uart-tape-meta { gap: 10px; color: var(--uart-text-2); font-size: 11px; }
+    .uart-vsep { width: 1px; height: 14px; background: var(--uart-border); flex: none; margin: 0 2px; }
+    .uart-tape-head .uart-input { height: 25px; width: 106px; font-size: 11.5px; }
+    .uart-tape-head .uart-select { height: 25px; width: auto; font-size: 11.5px; }
+    .uart-tape-head .uart-search-input { width: 152px; }
+    .uart-spacer { flex: 1 1 auto; }
+
+    /* More actions popover menu */
+    .uart-menu { position: relative; }
+    .uart-menu > summary { list-style: none; }
+    .uart-menu > summary::-webkit-details-marker { display: none; }
+    .uart-menu[open] > .uart-menu-btn { background: var(--uart-surface-2); color: var(--uart-text); }
+    .uart-menu-pop {
+      position: absolute; right: 0; top: calc(100% + 4px); z-index: 30;
+      min-width: 144px; padding: 4px;
+      display: flex; flex-direction: column; gap: 1px;
+      border: 1px solid var(--uart-border-strong); border-radius: 8px;
+      background: var(--uart-surface);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+    }
+    .uart-menu-pop .uart-button { width: 100%; justify-content: flex-start; height: 26px; padding: 0 8px; border-radius: 5px; }
+
+    /* Collapsible Rules / Dissector / Auto-Responder drawer */
+    .uart-drawer {
+      flex: none; display: flex; flex-direction: column; gap: 8px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--uart-border);
+      background: var(--uart-sidebar);
+      max-height: 220px; overflow-y: auto;
+    }
+    .uart-drawer-head { display: flex; align-items: center; gap: 10px; font-size: 11.5px; }
+    .uart-drawer-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
+    .uart-drawer-col { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+    .uart-drawer-sub { font-size: 10.5px; font-weight: 600; color: var(--uart-ink-3); text-transform: uppercase; letter-spacing: 0.04em; }
+    .uart-drawer-form { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+    .uart-drawer-form.uart-field-form {
+      display: grid;
+      grid-template-columns: minmax(72px, 1fr) 74px 48px 66px 48px 54px auto;
+      gap: 5px; align-items: center;
+    }
+    .uart-drawer-form.uart-field-form .uart-input,
+    .uart-drawer-form.uart-field-form .uart-select { width: 100%; min-width: 0; }
+    .uart-drawer-form .uart-input { height: 24px; font-size: 11.5px; flex: 1 1 90px; min-width: 50px; }
+    .uart-drawer-form .uart-select { height: 24px; font-size: 11.5px; }
+    .uart-drawer-arrow { color: var(--uart-ink-3); font-size: 12px; }
+    .uart-drawer-list { display: flex; flex-direction: column; gap: 4px; }
+    .uart-drawer-item {
+      display: flex; align-items: center; gap: 6px;
+      padding: 3px 6px; border-radius: 5px;
+      border: 1px solid var(--uart-border); background: var(--uart-surface);
+      font-size: 11.5px;
+    }
+    .uart-drawer-item input[type=checkbox] { margin: 0; accent-color: var(--uart-brand); }
+    .uart-drawer-code {
+      flex: 1 1 auto; min-width: 0; font-family: var(--uart-mono); font-size: 11px;
+      color: var(--uart-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .uart-drawer-tag {
+      font-size: 10px; font-family: var(--uart-mono); color: var(--uart-ink-3);
+      padding: 1px 5px; border-radius: 4px; background: var(--uart-surface-2);
+    }
+    .uart-rule-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--uart-ink-3); }
+    .uart-rule-dot.is-red { background: var(--uart-err); }
+    .uart-rule-dot.is-amber { background: var(--uart-warn); }
+    .uart-rule-dot.is-green { background: var(--uart-ok); }
+    .uart-rule-dot.is-blue { background: var(--uart-brand); }
+    .uart-rule-dot.is-mute { background: transparent; border: 1.5px dashed var(--uart-ink-3); }
+
+    /* Telemetry inline line (transparent, borderless, left-aligned) */
     .uart-rate { font-size: 11px; color: var(--uart-text-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
     .uart-rate.is-idle { opacity: 0.55; }
-    /* Rate + totals read as one quiet line; the direction colour lives in a dot so
-       the numbers stay legible against any theme background. */
     .uart-telemetry {
       display: inline-flex; align-items: center; gap: 12px;
+      border: 0; background: transparent;
       font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap;
       color: var(--uart-text-2);
     }
@@ -2888,209 +4583,344 @@ window.__ModuleLoader__.load({
     .uart-tally::before { content: ''; width: 6px; height: 6px; border-radius: 50%; flex: none; }
     .uart-tally.is-rx::before { background: var(--uart-ok); }
     .uart-tally.is-tx::before { background: var(--uart-brand); }
-    .uart-tape-head .uart-input { height: 26px; width: 118px; font-size: 11.5px; }
-    .uart-tape-head .uart-select { height: 26px; width: auto; font-size: 11.5px; }
-    .uart-spacer { flex: 1 1 auto; }
-    .uart-toggle { display: inline-flex; align-items: center; gap: 5px; color: var(--uart-text-2); font-size: 11px; cursor: pointer; user-select: none; }
+    .uart-toggle { display: inline-flex; align-items: center; gap: 4px; color: var(--uart-text-2); font-size: 11px; cursor: pointer; user-select: none; }
     .uart-toggle input { margin: 0; accent-color: var(--uart-brand); }
-    .uart-count { color: var(--uart-text-2); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-    .uart-tape { flex: 1 1 auto; min-height: 0; overflow: auto; background: var(--uart-surface); border-radius: 0 0 12px 12px; padding: 4px 0 8px; }
+    .uart-count { color: var(--uart-ink-3); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .uart-search-count { font-size: 11px; color: var(--uart-text-2); font-variant-numeric: tabular-nums; }
+    .uart-search-count.is-empty { color: var(--uart-danger); font-weight: 500; }
+
+    /* ── Live frame tape ────────────────────────────────────────────────────── */
+    .uart-tape-wrap { position: relative; flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+    .uart-tape-cols {
+      display: grid; grid-template-columns: 84px 32px 42px minmax(0, 1fr) 5px var(--uart-ascii-w, minmax(0, 220px));
+      gap: 8px; align-items: center; flex: none;
+      padding: 4px 14px;
+      border-bottom: 1px solid var(--uart-border);
+      background: var(--uart-sidebar);
+      color: var(--uart-ink-3);
+      font-size: 10px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase;
+      user-select: none;
+    }
+    .uart-tape-cols.has-hex.no-ascii,
+    .uart-tape-cols.no-hex.has-ascii { grid-template-columns: 84px 32px 42px minmax(0, 1fr); }
+    .uart-tape-cols .uart-col-len { text-align: right; }
+    .uart-tape { flex: 1 1 auto; min-height: 0; overflow: auto; background: var(--uart-surface); padding: 2px 0 8px; }
+    .uart-jump-bottom {
+      position: absolute; right: 16px; bottom: 12px; z-index: 4;
+      height: 26px; padding: 0 11px; border-radius: 999px;
+      border: 1px solid var(--uart-border-strong);
+      background: var(--uart-ink-strong);
+      color: var(--uart-bg);
+      font: inherit; font-size: 11px; font-weight: 600; cursor: pointer;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.16);
+    }
+    .uart-jump-bottom:hover { filter: brightness(1.08); }
+    .uart-record-btn.is-recording {
+      color: var(--uart-danger);
+      background: color-mix(in srgb, var(--uart-danger) 10%, transparent);
+      border-color: color-mix(in srgb, var(--uart-danger) 30%, transparent);
+      font-weight: 600;
+    }
+
     .uart-frame {
-      display: grid; grid-template-columns: 84px 34px 44px minmax(0, 1fr) minmax(0, 210px);
+      --uart-hex-w: minmax(0, 1fr);
+      display: grid; grid-template-columns: 84px 32px 42px minmax(0, 1fr) minmax(0, 210px);
       gap: 8px; align-items: start;
       padding: 3px 14px 3px 12px;
       border-left: 2px solid transparent;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 12px; line-height: 1.6;
+      border-bottom: 1px solid color-mix(in srgb, var(--uart-border) 38%, transparent);
+      font-family: var(--uart-mono);
+      font-size: 12px; line-height: 1.55;
+      cursor: pointer;
     }
-    .uart-frame:nth-of-type(even) { background: color-mix(in srgb, var(--uart-surface-2) 45%, transparent); }
-    .uart-frame:hover { background: var(--uart-surface-2); }
-    .uart-frame.is-tx { border-left-color: var(--uart-tx); }
-    .uart-frame.is-rx { border-left-color: var(--uart-rx); }
-    .uart-time { color: var(--uart-text-2); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-    .uart-dir { display: inline-flex; align-items: center; justify-content: center; height: 16px; border-radius: 4px; font-size: 9.5px; font-weight: 700; letter-spacing: .06em; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-    .uart-frame.is-tx .uart-dir { color: color-mix(in srgb, var(--uart-tx) 78%, var(--uart-text)); background: color-mix(in srgb, var(--uart-tx) 16%, transparent); }
-    .uart-frame.is-rx .uart-dir { color: color-mix(in srgb, var(--uart-rx) 72%, var(--uart-text)); background: color-mix(in srgb, var(--uart-rx) 16%, transparent); }
-    .uart-len { color: var(--uart-text-2); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-    /* Long frames wrap inside their own column only: the two text columns start on
-       the same line and never push each other onto a second row. */
+    .uart-frame:hover { background: var(--uart-hover); }
+    .uart-frame.is-tx { border-left-color: color-mix(in srgb, var(--uart-tx) 70%, transparent); }
+    .uart-frame.is-rx { border-left-color: color-mix(in srgb, var(--uart-rx) 60%, transparent); }
+    .uart-frame.is-rule-red { background: color-mix(in srgb, var(--uart-err) 11%, transparent); border-left-color: var(--uart-err); }
+    .uart-frame.is-rule-amber { background: color-mix(in srgb, var(--uart-warn) 12%, transparent); border-left-color: var(--uart-warn); }
+    .uart-frame.is-rule-green { background: color-mix(in srgb, var(--uart-ok) 11%, transparent); border-left-color: var(--uart-ok); }
+    .uart-frame.is-rule-blue { background: color-mix(in srgb, var(--uart-brand) 11%, transparent); border-left-color: var(--uart-brand); }
+    .uart-frame.is-bookmarked .uart-time { color: var(--uart-warn); font-weight: 600; }
+    .uart-frame.is-selected {
+      background: color-mix(in srgb, var(--uart-brand) 10%, var(--uart-surface-2));
+      border-left-color: var(--uart-brand);
+    }
+    .uart-frame.is-hit { background: color-mix(in srgb, var(--uart-warn) 16%, transparent); }
+    .uart-frame.is-current-hit { background: color-mix(in srgb, var(--uart-warn) 28%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--uart-warn) 55%, transparent); }
+
+    /* Timeline bookmark divider */
+    .uart-mark-row {
+      display: flex; align-items: center; gap: 8px;
+      padding: 5px 14px; user-select: none;
+    }
+    .uart-mark-time { font-family: var(--uart-mono); font-size: 10.5px; color: var(--uart-ink-3); font-variant-numeric: tabular-nums; }
+    .uart-mark-line { flex: 1 1 auto; height: 1px; background: var(--uart-border); }
+    .uart-mark-label {
+      font-size: 11px; font-weight: 500; color: var(--uart-text-2);
+      padding: 1px 8px; border-radius: 999px;
+      border: 1px solid var(--uart-border); background: var(--uart-sidebar);
+    }
+
+    .uart-time { color: var(--uart-ink-3); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .uart-dir {
+      display: inline-flex; align-items: center; justify-content: center;
+      height: 16px; border-radius: 3px;
+      font-size: 9.5px; font-weight: 700; letter-spacing: .05em;
+      font-family: var(--uart-mono);
+    }
+    .uart-frame.is-tx .uart-dir { color: var(--uart-tx); background: color-mix(in srgb, var(--uart-tx) 12%, transparent); }
+    .uart-frame.is-rx .uart-dir { color: var(--uart-rx); background: color-mix(in srgb, var(--uart-rx) 12%, transparent); }
+    .uart-len { color: var(--uart-ink-3); font-size: 11px; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
     .uart-hex { min-width: 0; color: var(--uart-text); font-weight: 500; white-space: pre-wrap; overflow-wrap: anywhere; }
     .uart-ascii { min-width: 0; color: var(--uart-ink-2); white-space: pre-wrap; overflow-wrap: anywhere; }
-    /* Selection is restricted BY REGION, not by row controls: a frame is a table,
-       not prose. Nothing in the row is selectable except the ASCII payload cell, so
-       dragging across the log copies messages only — never the timestamp, TX/RX
-       tag, byte count or the hex dump. */
     .uart-frame, .uart-history-row { user-select: none; -webkit-user-select: none; }
     .uart-ascii { user-select: text; -webkit-user-select: text; cursor: text; }
-    .uart-frame ::selection, .uart-frame::selection { background: color-mix(in srgb, var(--uart-brand) 26%, transparent); }
-    .uart-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; height: 100%; min-height: 150px; padding: 24px; text-align: center; }
-    .uart-empty-icon { color: var(--uart-border-strong); }
-    .uart-empty-title { font-size: 13px; font-weight: 600; }
-    .uart-empty-body { color: var(--uart-text-2); font-size: 12px; max-width: 34ch; }
-    .uart-composer { display: flex; gap: 8px; align-items: flex-end; flex: none; }
-    .uart-textarea {
-      flex: 1 1 auto; min-width: 0; min-height: 44px; max-height: 140px;
-      padding: 8px 10px;
+    .uart-frame ::selection, .uart-frame::selection { background: color-mix(in srgb, var(--uart-brand) 24%, transparent); }
+
+    /* ── Frame Inspector (docked bottom of tape) ────────────────────────────── */
+    .uart-inspector {
+      flex: none;
+      border-top: 1px solid var(--uart-border);
+      background: var(--uart-sidebar);
+      padding: 8px 14px;
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .uart-inspector-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .uart-inspector-head .uart-dir.is-tx { color: var(--uart-tx); background: color-mix(in srgb, var(--uart-tx) 12%, transparent); padding: 0 5px; }
+    .uart-inspector-head .uart-dir.is-rx { color: var(--uart-rx); background: color-mix(in srgb, var(--uart-rx) 12%, transparent); padding: 0 5px; }
+    .uart-inspector-meta { font-size: 11px; color: var(--uart-text-2); font-family: var(--uart-mono); font-variant-numeric: tabular-nums; }
+    .uart-inspector-cks {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 2px 7px; border-radius: 5px;
       border: 1px solid var(--uart-border);
-      border-radius: 8px;
-      background: var(--uart-bg);
+      background: var(--uart-surface);
+      font: 10.5px/1.4 var(--uart-mono);
+      color: var(--uart-text-2); font-variant-numeric: tabular-nums;
+    }
+    .uart-inspector-body { display: flex; flex-direction: column; gap: 3px; }
+    .uart-inspector-row { display: grid; grid-template-columns: 46px minmax(0, 1fr); gap: 8px; align-items: baseline; }
+    .uart-inspector-k { font-size: 10px; font-weight: 600; color: var(--uart-ink-3); text-transform: uppercase; letter-spacing: .04em; }
+    .uart-inspector-v {
+      font-family: var(--uart-mono); font-size: 11.5px; color: var(--uart-text);
+      white-space: pre-wrap; overflow-wrap: anywhere;
+      user-select: text; -webkit-user-select: text;
+    }
+    .uart-inspector-fields { display: flex; flex-wrap: wrap; gap: 6px; }
+    .uart-field-pill {
+      display: inline-flex; align-items: baseline; gap: 5px;
+      padding: 1px 7px; border-radius: 4px;
+      border: 1px solid var(--uart-border); background: var(--uart-surface);
+      font-family: var(--uart-mono); font-size: 11px;
+    }
+    .uart-field-pill-k { color: var(--uart-ink-3); font-size: 10px; }
+    .uart-inspector-note { font-size: 11.5px; color: var(--uart-warn); }
+
+    .uart-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; height: 100%; min-height: 150px; padding: 24px; text-align: center; }
+    .uart-empty-icon { color: var(--uart-border-strong); }
+    .uart-empty-title { font-size: 13px; font-weight: 600; color: var(--uart-text); }
+    .uart-empty-body { color: var(--uart-text-2); font-size: 12px; max-width: 36ch; }
+
+    /* ── Docked Composer ────────────────────────────────────────────────────── */
+    .uart-send-card {
+      flex: none; padding: 10px 14px 10px; gap: 7px;
+      border-top: 1px solid var(--uart-border);
+      background: var(--uart-sidebar);
+    }
+    .uart-composer { display: flex; gap: 8px; align-items: stretch; flex: none; }
+    .uart-textarea {
+      flex: 1 1 auto; min-width: 0; min-height: 40px; max-height: 130px;
+      padding: 7px 10px;
+      border: 1px solid var(--uart-border);
+      border-radius: 6px;
+      background: var(--uart-surface);
       color: var(--uart-text);
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 12px; line-height: 1.55; resize: vertical;
+      font-family: var(--uart-mono);
+      font-size: 12px; line-height: 1.5; resize: vertical;
     }
     .uart-textarea::placeholder { color: var(--uart-ink-3); opacity: 1; }
-    .uart-composer-side { display: flex; flex-direction: column; gap: 6px; align-items: stretch; flex: none; }
-    .uart-hint { color: var(--uart-text-2); font-size: 10.5px; text-align: right; white-space: nowrap; }
-    .uart-quick { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; }.uart-quick-chip {
+    .uart-send-btn { flex: none; min-width: 92px; height: auto; min-height: 40px; padding: 0 14px; align-self: stretch; }
+    .uart-send-mode { flex: none; }
+    .uart-send-error { font-size: 11px; color: var(--uart-danger); font-weight: 500; }
+    .uart-composer-foot { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .uart-composer-ending { display: inline-flex; align-items: center; gap: 5px; }
+    .uart-composer-foot .uart-select,
+    .uart-composer-foot .uart-input { height: 24px; font-size: 11.5px; }
+    .uart-composer-foot .uart-button { height: 24px; padding: 0 9px; font-size: 11.5px; }
+    .uart-hint { color: var(--uart-ink-3); font-size: 11px; text-align: right; white-space: nowrap; }
+    .uart-quick { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+    .uart-quick-chip {
       display: inline-flex; align-items: center; gap: 4px;
-      max-width: 220px; padding: 3px 8px;
-      border: 1px solid var(--uart-border); border-radius: 999px;
-      background: transparent; color: var(--uart-text);
+      max-width: 220px; padding: 2px 7px;
+      border: 1px solid var(--uart-border); border-radius: 5px;
+      background: var(--uart-surface); color: var(--uart-text);
       font-size: 11px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     }
-    .uart-quick-chip:hover:not(:disabled) { border-color: var(--uart-accent); color: var(--uart-accent); }
+    .uart-quick-chip:hover:not(:disabled) { border-color: var(--uart-border-strong); background: var(--uart-surface-2); }
     .uart-quick-chip:disabled { opacity: 0.45; cursor: default; }
+    .uart-quick-tag {
+      font-size: 9px; font-weight: 700; letter-spacing: .04em;
+      padding: 0 4px; border-radius: 3px;
+      color: var(--uart-text-2); background: var(--uart-surface-2);
+    }
     .uart-quick-x { color: var(--uart-ink-3); font-size: 12px; line-height: 1; }
-    .uart-quick-x:hover { color: var(--uart-error); }
+    .uart-quick-x:hover { color: var(--uart-danger); }
     .uart-quick-add {
       width: 20px; height: 20px; padding: 0; line-height: 1;
-      border: 1px dashed var(--uart-border); border-radius: 999px;
+      border: 1px dashed var(--uart-border-strong); border-radius: 5px;
       background: transparent; color: var(--uart-text-2); cursor: pointer; font-size: 12px;
     }
-    .uart-quick-add:hover { border-color: var(--uart-accent); color: var(--uart-accent); }
+    .uart-quick-add:hover { border-color: var(--uart-text); color: var(--uart-text); }
     .uart-auto-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
-    .uart-auto-row .uart-label { font-size: 10.5px; }
-    .uart-search-bar { display: flex; align-items: center; gap: 6px; padding: 4px 10px 6px; }
-    .uart-search-input { flex: 0 1 260px; height: 24px; font-size: 11.5px; }
-    .uart-search-count { font-size: 11px; color: var(--uart-text-2); font-variant-numeric: tabular-nums; }
-    .uart-search-count.is-empty { color: var(--uart-error); }
-    /* Capture page: three labelled sections (conditions / timeline / result) on one
-       card. Section titles are small labels, the action row is the only place a
-       button lives, and the result pane owns the remaining height. */
+    .uart-auto-row .uart-label { font-size: 11px; }
+
+    /* ── Real-time Canvas Serial Plotter ────────────────────────────────────── */
+    .uart-plotter-body {
+      display: flex; flex-direction: column;
+      flex: 1 1 auto; min-height: 0; min-width: 0; overflow: hidden;
+      background: var(--uart-surface);
+    }
+    .uart-plot-head { gap: 7px; }
+    .uart-plot-regex { width: 240px !important; font-family: var(--uart-mono); }
+    .uart-plot-legend { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-height: 24px; }
+    .uart-plot-chip {
+      display: inline-flex; align-items: center; gap: 6px;
+      height: 24px; padding: 0 8px;
+      border: 1px solid var(--uart-border); border-radius: 5px;
+      background: var(--uart-sidebar); color: var(--uart-text);
+      font: inherit; font-size: 11.5px; cursor: pointer;
+    }
+    .uart-plot-chip:hover { border-color: var(--uart-border-strong); }
+    .uart-plot-chip.is-hidden { opacity: 0.42; text-decoration: line-through; }
+    .uart-plot-swatch { width: 8px; height: 8px; border-radius: 2px; flex: none; }
+    .uart-plot-ch-name { font-weight: 500; color: var(--uart-text-2); }
+    .uart-plot-ch-val { font-family: var(--uart-mono); font-weight: 600; font-variant-numeric: tabular-nums; }
+    .uart-plot-stage { position: relative; flex: 1 1 auto; min-height: 200px; width: 100%; overflow: hidden; }
+    .uart-plot-canvas { display: block; width: 100%; height: 100%; }
+    .uart-plot-empty { position: absolute; inset: 0; pointer-events: none; }
+
+    /* ── Banners & non-intrusive floating toast ─────────────────────────────── */
+    .uart-banner {
+      display: flex; align-items: center; gap: 8px;
+      padding: 6px 14px; font-size: 12px; flex: none;
+      border-bottom: 1px solid var(--uart-border);
+      background: var(--uart-sidebar);
+    }
+    .uart-banner.is-error {
+      border-bottom-color: color-mix(in srgb, var(--uart-danger) 30%, transparent);
+      background: color-mix(in srgb, var(--uart-danger) 8%, var(--uart-surface));
+      color: var(--uart-danger);
+    }
+    .uart-banner.is-agent {
+      border-bottom-color: color-mix(in srgb, var(--uart-warn) 35%, transparent);
+      background: color-mix(in srgb, var(--uart-warn) 9%, var(--uart-surface));
+      color: var(--uart-text);
+    }
+    .uart-agent-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--uart-warn); }
+    .uart-banner-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .uart-banner .uart-button { height: 24px; }
+
+    .uart-toast {
+      position: absolute; left: 50%; top: 7px; transform: translateX(-50%); z-index: 40;
+      max-width: min(380px, calc(100% - 32px));
+      padding: 5px 12px; border-radius: 6px;
+      background: var(--uart-ink-strong); color: var(--uart-bg);
+      font-size: 11.5px; font-weight: 500; white-space: nowrap;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.16);
+      pointer-events: none;
+    }
+
+    /* ── Capture / Timeline view ────────────────────────────────────────────── */
     .uart-capture-body {
       display: flex; flex-direction: column; overflow: auto; min-width: 0;
-      /* Reserve the scrollbar lane: without it the scrollbar paints over the
-         primary button that sits flush against the right edge. */
-      scrollbar-gutter: stable;
+      scrollbar-gutter: stable; background: var(--uart-surface);
     }
-    .uart-cap-card { flex: 1 1 auto; min-height: 0; width: 100%; padding: 16px; gap: 18px; }
+    .uart-cap-card { flex: 1 1 auto; min-height: 0; width: 100%; padding: 16px 20px; gap: 18px; }
     .uart-cap-section { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
     .uart-cap-section + .uart-cap-section { padding-top: 16px; border-top: 1px solid var(--uart-border); }
-    /* The result pane owns whatever height is left, so the page never ends in a
-       half-filled card with dead space under it. */
     .uart-cap-section:last-child { flex: 1 1 auto; min-height: 0; }
     .uart-cap-section:last-child .uart-capture-output { flex: 1 1 auto; }
-    .uart-cap-section-title { margin: 0; font-size: 11px; font-weight: 600; letter-spacing: 0.02em; color: var(--uart-text-2); }
+    .uart-cap-section-title { margin: 0; font-size: 11px; font-weight: 600; letter-spacing: 0.03em; text-transform: uppercase; color: var(--uart-ink-3); }
     .uart-cap-grid {
       display: grid; flex: none;
       grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
       gap: 10px 12px; align-items: end;
     }
-    .uart-cap-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+    .uart-cap-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
     .uart-cap-field.is-wide { grid-column: span 2; }
     .uart-cap-label { font-size: 11px; color: var(--uart-text-2); white-space: nowrap; }
     .uart-cap-field .uart-input { width: 100%; min-width: 0; }
     .uart-cap-actions { display: flex; justify-content: flex-end; gap: 8px; }
-    .uart-cap-actions .uart-button { min-width: 132px; }
+    .uart-cap-actions .uart-button { min-width: 124px; }
     .uart-cap-timeline-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     .uart-cap-timeline-head .uart-hint { text-align: left; white-space: normal; }
-    .uart-cap-card .uart-textarea { min-height: 96px; }
+    .uart-cap-card .uart-textarea { min-height: 92px; }
     .uart-capture-output {
       margin: 0; padding: 10px 12px; min-height: 140px;
       flex: 1 1 auto; min-width: 0;
-      border: 1px solid var(--uart-border); border-radius: 8px;
-      background: var(--uart-surface-2); color: var(--uart-text);
-      font: 11.5px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      border: 1px solid var(--uart-border); border-radius: 6px;
+      background: var(--uart-sidebar); color: var(--uart-text);
+      font: 11.5px/1.6 var(--uart-mono);
       white-space: pre; overflow: auto;
     }
-    /* Empty state: the pane explains itself instead of showing a blank rectangle. */
     .uart-capture-output:empty::before {
       content: attr(data-empty);
-      color: var(--uart-text-2);
-      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-      font-size: 12px;
-      white-space: normal;
+      color: var(--uart-ink-3);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 12px; white-space: normal;
     }
-    .uart-frame.is-hit { background: color-mix(in srgb, var(--uart-accent) 12%, transparent); }
-    .uart-frame.is-current-hit { background: color-mix(in srgb, var(--uart-accent) 26%, transparent); outline: 1px solid color-mix(in srgb, var(--uart-accent) 55%, transparent); }
-    .uart-banner { display: flex; align-items: center; gap: 8px; padding: 7px 12px; border-radius: 9px; border: 1px solid var(--uart-border); background: transparent; font-size: 12px; }
-    .uart-banner.is-ok { border-color: color-mix(in srgb, var(--uart-ok) 40%, transparent); background: color-mix(in srgb, var(--uart-ok) 8%, transparent); }
-    .uart-banner.is-error { border-color: color-mix(in srgb, var(--uart-danger) 40%, transparent); background: color-mix(in srgb, var(--uart-danger) 7%, transparent); }
-    .uart-banner.is-agent { border-color: color-mix(in srgb, var(--uart-warn) 45%, transparent); background: color-mix(in srgb, var(--uart-warn) 9%, transparent); color: var(--uart-text); }
-    .uart-agent-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--uart-warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--uart-warn) 20%, transparent); }
-    @media (prefers-reduced-motion: no-preference) {
-      .uart-agent-dot { animation: uart-agent-pulse 1.8s ease-in-out infinite; }
-    }
-    @keyframes uart-agent-pulse {
-      0%, 100% { opacity: 1; box-shadow: 0 0 0 3px color-mix(in srgb, var(--uart-warn) 20%, transparent); }
-      50% { opacity: .65; box-shadow: 0 0 0 5px color-mix(in srgb, var(--uart-warn) 8%, transparent); }
-    }
-    .uart-banner-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-    .uart-banner .uart-button { height: 24px; }
-    .uart-tabs { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border: 1px solid var(--uart-border); border-radius: 9px; background: var(--uart-surface-2); }
-    .uart-tab { height: 24px; padding: 0 12px; border: 0; border-radius: 7px; background: transparent; color: var(--uart-text-2); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap; }
-    .uart-tab:hover:not(.is-active) { color: var(--uart-text); }
-    .uart-tab.is-active { background: var(--uart-surface); color: var(--uart-text); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08); }
-    .uart-orchestrator-desc { margin: 0; color: var(--uart-text-2); font-size: 11.5px; line-height: 1.55; }
-    .uart-orchestrator-meta { margin: 0; color: var(--uart-ink-3); font-size: 11px; line-height: 1.5; }
-    .uart-orchestrator-target { margin: 0; color: var(--uart-text-2); font-size: 11px; line-height: 1.5; }
-    .uart-orchestrator-kv { display: flex; flex-direction: column; gap: 6px; }
-    .uart-kv-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: 11.5px; }
-    .uart-kv-key { color: var(--uart-text-2); white-space: nowrap; }
-    .uart-kv-value { color: var(--uart-text); text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-    .uart-orchestrator-idle { margin: 0; color: var(--uart-text-2); font-size: 11.5px; line-height: 1.6; }
-    .uart-orchestrator-smoke { flex: 1 1 56%; min-height: 168px; overflow: hidden; }
-    /* The Orchestrator page is a single stacked column at EVERY width.
-       Two-column grid on this page produced repeated misalignment: the parameter
-       card and the smoke card fought over the row height and the connect button
-       ended up painted on top of the smoke header. Stacking removes that whole
-       class of bug; on wide screens the form itself spreads out horizontally. */
+
+    /* ── Orchestrator view ──────────────────────────────────────────────────── */
     .uart-orchestrator-body {
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-      overflow-y: auto;
-      overflow-x: hidden;
+      display: flex; flex-direction: column; gap: 0;
+      overflow-y: auto; overflow-x: hidden;
+      scrollbar-gutter: stable; background: var(--uart-surface);
     }
-    .uart-orchestrator-body > .uart-rail { flex: none; width: 100%; height: auto; overflow: visible; }
-    .uart-orchestrator-body > .uart-main { flex: none; width: 100%; min-height: 480px; }
-    /* Wide screens: the profile form lays out in columns instead of a tall card. */
+    .uart-orchestrator-body > .uart-rail {
+      flex: none; width: 100%; height: auto; overflow: visible; gap: 12px;
+      padding: 14px 20px; border-top: 0; border-bottom: 1px solid var(--uart-border);
+    }
+    .uart-orchestrator-body > .uart-main { flex: none; width: 100%; min-height: 440px; }
     .uart-orchestrator-body > .uart-rail > .uart-orchestrator-form {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-      align-items: end;
-      gap: 10px;
+      grid-template-columns: minmax(180px, 1fr) minmax(160px, 1fr) auto;
+      align-items: end; gap: 8px 10px;
     }
     .uart-orchestrator-body > .uart-rail > .uart-orchestrator-form > .uart-group-title,
     .uart-orchestrator-body > .uart-rail > .uart-orchestrator-form > .uart-orchestrator-desc,
     .uart-orchestrator-body > .uart-rail > .uart-orchestrator-form > .uart-orchestrator-meta,
     .uart-orchestrator-body > .uart-rail > .uart-orchestrator-form > .uart-orchestrator-target { grid-column: 1 / -1; }
-    .uart-orchestrator-body > .uart-rail > .uart-orchestrator-form > .uart-button { grid-column: 1 / -1; }
+    .uart-orchestrator-body > .uart-rail > .uart-orchestrator-form > .uart-field:first-of-type { grid-column: 1 / -1; max-width: 360px; }
+    .uart-orchestrator-body > .uart-rail > .uart-orchestrator-form > .uart-button { width: auto; min-width: 112px; height: 28px; }
+    .uart-orchestrator-desc { margin: 0; color: var(--uart-text-2); font-size: 11.5px; line-height: 1.55; }
+    .uart-orchestrator-meta { margin: 0; color: var(--uart-ink-3); font-size: 11px; line-height: 1.5; }
+    .uart-orchestrator-target { margin: 0; color: var(--uart-text-2); font-size: 11px; line-height: 1.5; }
+    .uart-orchestrator-kv { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px 12px; }
+    .uart-kv-row { display: flex; flex-direction: column; gap: 2px; font-size: 12px; padding: 6px 10px; border-radius: 6px; background: var(--uart-surface); border: 1px solid var(--uart-border); }
+    .uart-kv-key { color: var(--uart-ink-3); font-size: 10.5px; font-weight: 500; white-space: nowrap; }
+    .uart-kv-value { color: var(--uart-text); font-weight: 600; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+    .uart-orchestrator-idle { margin: 0; color: var(--uart-text-2); font-size: 11.5px; line-height: 1.6; }
+    .uart-orchestrator-smoke { flex: 1 1 56%; min-height: 168px; overflow: hidden; border-bottom: 1px solid var(--uart-border); }
     .uart-orchestrator-commands { flex: 1 1 44%; min-height: 140px; overflow: hidden; }
-    .uart-orchestrator-head { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-bottom: 1px solid var(--uart-border); flex-wrap: wrap; }
+    .uart-orchestrator-head { display: flex; align-items: center; gap: 10px; padding: 9px 20px; border-bottom: 1px solid var(--uart-border); flex-wrap: wrap; background: var(--uart-surface); }
     .uart-orchestrator-title { font-size: 12px; font-weight: 600; }
-    .uart-orchestrator-head .uart-button.is-primary { height: 26px; padding: 0 10px; font-size: 11.5px; }
+    .uart-orchestrator-head .uart-button.is-primary { height: 25px; padding: 0 10px; font-size: 11.5px; }
     .uart-orchestrator-steps { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 4px 0 8px; }
     .uart-step {
-      display: grid; grid-template-columns: 16px 168px minmax(0, 1fr) 76px 60px;
-      gap: 8px; align-items: baseline;
-      padding: 4px 12px;
-      border-left: 2px solid transparent;
-      font-size: 12px;
+      display: grid; grid-template-columns: 16px 168px minmax(0, 1fr) 76px 60px 16px;
+      gap: 8px; align-items: baseline; padding: 5px 20px;
+      border-left: 2px solid transparent; font-size: 12px;
     }
-    .uart-step:nth-of-type(even) { background: color-mix(in srgb, var(--uart-surface-2) 40%, transparent); }
     .uart-step-icon { font-weight: 700; text-align: center; }
     .uart-step-icon.is-pass { color: var(--uart-ok); }
     .uart-step-icon.is-fail, .uart-step-icon.is-timeout { color: var(--uart-danger); }
     .uart-step-icon.is-report { color: var(--uart-text-2); }
     .uart-step.is-pending { color: var(--uart-text-2); font-style: italic; }
-    .uart-step-cmd { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; overflow-wrap: anywhere; }
+    .uart-step-cmd { font-family: var(--uart-mono); font-size: 11.5px; overflow-wrap: anywhere; }
     .uart-step-title { color: var(--uart-text-2); font-size: 11.5px; overflow-wrap: anywhere; }
-    .uart-step-ms { color: var(--uart-text-2); font-size: 11px; text-align: right; font-variant-numeric: tabular-nums; }
+    .uart-step-ms { color: var(--uart-ink-3); font-size: 11px; text-align: right; font-variant-numeric: tabular-nums; }
     .uart-step-note { grid-column: 2 / -1; color: var(--uart-danger); font-size: 11px; overflow-wrap: anywhere; }
     .uart-verdict {
-      justify-self: start;
-      padding: 1px 6px; border-radius: 4px;
+      justify-self: start; padding: 1px 6px; border-radius: 4px;
       background: var(--uart-surface-2); color: var(--uart-text-2);
       font-size: 10px; font-weight: 700; letter-spacing: 0.04em;
       font-variant-numeric: tabular-nums; white-space: nowrap;
@@ -3098,156 +4928,126 @@ window.__ModuleLoader__.load({
     .uart-verdict.is-pass { color: var(--uart-ok); background: color-mix(in srgb, var(--uart-ok) 12%, transparent); }
     .uart-verdict.is-fail, .uart-verdict.is-timeout { color: var(--uart-danger); background: color-mix(in srgb, var(--uart-danger) 10%, transparent); }
     .uart-cmd-list { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 4px 0 8px; }
-    .uart-cmd { display: grid; grid-template-columns: 168px minmax(0, 1fr) auto auto; gap: 8px; align-items: center; padding: 3px 12px; font-size: 12px; }
-    .uart-cmd:nth-of-type(even) { background: color-mix(in srgb, var(--uart-surface-2) 40%, transparent); }
-    .uart-cmd:hover { background: var(--uart-surface-2); }
-    .uart-cmd-name { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; overflow-wrap: anywhere; }
+    .uart-cmd { display: grid; grid-template-columns: 168px minmax(0, 1fr) auto auto; gap: 8px; align-items: center; padding: 4px 20px; font-size: 12px; border-bottom: 1px solid color-mix(in srgb, var(--uart-border) 40%, transparent); }
+    .uart-cmd:hover { background: var(--uart-hover); }
+    .uart-cmd-name { font-family: var(--uart-mono); font-size: 11.5px; overflow-wrap: anywhere; }
     .uart-cmd-title { color: var(--uart-text-2); font-size: 11.5px; overflow-wrap: anywhere; }
     .uart-cmd-flag { margin-left: 6px; padding: 0 4px; border-radius: 3px; background: var(--uart-surface-2); color: var(--uart-text-2); font-size: 9.5px; letter-spacing: 0.05em; }
     .uart-cmd .uart-button { height: 22px; padding: 0 8px; font-size: 11px; }
-    .uart-count.is-good { color: color-mix(in srgb, var(--uart-ok) 78%, var(--uart-text)); }
-    .uart-count.is-bad { color: color-mix(in srgb, var(--uart-danger) 78%, var(--uart-text)); }
-
-    /* ── History view ───────────────────────────────────────────────────────── */
-    .uart-history-body {
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-      min-width: 0;
-      overflow: hidden;
-    }
-    .uart-history-body > .uart-card { width: 100%; min-width: 0; }
-    .uart-history-head {
-      display: grid;
-      grid-template-columns: 84px 34px 44px minmax(0, 1fr);
-      gap: 8px;
-      align-items: center;
-      padding: 5px 14px 5px 12px;
-      border-bottom: 1px solid var(--uart-border);
-      background: transparent;
-      color: var(--uart-text-2);
-      font-size: 10.5px;
-      font-weight: 600;
-      letter-spacing: 0.04em;
-      text-transform: uppercase;
-    }
-    .uart-history-list { border-radius: 0 0 12px 12px; }
-    .uart-history-row { border-bottom: 1px solid color-mix(in srgb, var(--uart-border) 55%, transparent); }
-    .uart-history-row:nth-of-type(even) { background: color-mix(in srgb, var(--uart-surface-2) 45%, transparent); }
-    .uart-history-row:hover { background: var(--uart-surface-2); }
-
-    /* ── Orchestrator page ───────────────────────────────────────────────────────────── */
-    .uart-orchestrator-progress { display: flex; align-items: center; gap: 8px; padding: 6px 12px 0; }
-    .uart-orchestrator-progress-track { flex: 1 1 auto; height: 4px; border-radius: 999px; background: var(--uart-surface-2); overflow: hidden; }
+    .uart-count.is-good { color: var(--uart-ok); }
+    .uart-count.is-bad { color: var(--uart-danger); }
+    .uart-orchestrator-progress { display: flex; align-items: center; gap: 8px; padding: 6px 20px 0; }
+    .uart-orchestrator-progress-track { flex: 1 1 auto; height: 3px; border-radius: 999px; background: var(--uart-surface-2); overflow: hidden; }
     .uart-orchestrator-progress-fill { height: 100%; background: var(--uart-brand); transition: width .2s ease; }
     .uart-orchestrator-progress-label { font-size: 11px; color: var(--uart-text-2); font-variant-numeric: tabular-nums; }
-    .uart-cmd-search { width: 140px; height: 24px; font-size: 11.5px; }
-    .uart-step-block { border-bottom: 1px solid color-mix(in srgb, var(--uart-border) 60%, transparent); }
+    .uart-cmd-search { width: 150px; height: 24px; font-size: 11.5px; }
+    .uart-step-block { border-bottom: 1px solid color-mix(in srgb, var(--uart-border) 50%, transparent); }
     .uart-step.is-expandable { cursor: pointer; }
-    .uart-step.is-expandable:hover { background: var(--uart-surface-2); }
-    .uart-step-chevron { color: var(--uart-text-2); font-size: 10px; text-align: right; }
-    .uart-step-detail { display: flex; flex-direction: column; gap: 4px; padding: 4px 12px 8px 36px; }
+    .uart-step.is-expandable:hover { background: var(--uart-hover); }
+    .uart-step-chevron { color: var(--uart-ink-3); font-size: 10px; text-align: right; }
+    .uart-step-detail { display: flex; flex-direction: column; gap: 4px; padding: 4px 20px 8px 44px; }
     .uart-step-detail-row { display: flex; gap: 8px; align-items: baseline; font-size: 11.5px; overflow-wrap: anywhere; }
-    .uart-step-detail-row code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; }
+    .uart-step-detail-row code { font-family: var(--uart-mono); font-size: 11.5px; }
     .uart-step-detail-row.is-bad { color: var(--uart-danger); }
-    .uart-step-detail-key { flex: none; width: 64px; color: var(--uart-text-2); font-size: 11px; }
+    .uart-step-detail-key { flex: none; width: 64px; color: var(--uart-ink-3); font-size: 11px; }
 
-    /* ── user-resizable columns ───────────────────────────────────────────────
-       CSS custom properties hold the live widths; two narrow grips drag them.
-       The rail grip sits between the rail and the log, the hex grip between HEX
-       and ASCII. Widths persist in localStorage so both carriers remember. */
-    .uart-body { --uart-rail-w: 248px; }
-    .uart-body.is-monitor { grid-template-columns: var(--uart-rail-w) 5px minmax(0, 1fr); }
-    .uart-grip { cursor: col-resize; border-radius: 3px; background: transparent; position: relative; touch-action: none; }
-    .uart-grip::after { content: ''; position: absolute; inset: 8px 1px; border-radius: 2px; background: var(--uart-border-strong); opacity: .35; }
-    .uart-grip:hover::after, .uart-grip.is-dragging::after { background: var(--uart-brand); opacity: .8; }
-    .uart-grip-hex { width: 5px; cursor: col-resize; border-radius: 3px; background: transparent; position: relative; flex: none; touch-action: none; }
-    .uart-grip-hex::after { content: ''; position: absolute; inset: 0 1px; border-left: 2px dotted var(--uart-border-strong); opacity: .8; }
-    .uart-grip-hex:hover::after, .uart-grip-hex.is-dragging::after { border-left-color: var(--uart-brand); opacity: 1; }
+    /* ── History view ───────────────────────────────────────────────────────── */
+    .uart-history-body { display: flex; flex-direction: column; gap: 0; min-width: 0; overflow: hidden; }
+    .uart-history-body > .uart-card { width: 100%; min-width: 0; }
+    .uart-history-head {
+      display: grid; grid-template-columns: 84px 32px 42px minmax(0, 1fr);
+      gap: 8px; align-items: center;
+      padding: 5px 14px;
+      border-bottom: 1px solid var(--uart-border);
+      background: var(--uart-sidebar);
+      color: var(--uart-ink-3);
+      font-size: 10px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase;
+    }
+    .uart-history-row { border-bottom: 1px solid color-mix(in srgb, var(--uart-border) 42%, transparent); }
+    .uart-history-row:hover { background: var(--uart-hover); }
+
+    /* ── Resizable column dividers ──────────────────────────────────────────── */
+    .uart-grip { cursor: col-resize; background: var(--uart-border); position: relative; touch-action: none; }
+    .uart-grip::before { content: ''; position: absolute; inset: 0 -3px; }
+    .uart-grip:hover, .uart-grip.is-dragging { background: var(--uart-brand); }
+    .uart-grip-hex { width: 5px; cursor: col-resize; background: transparent; position: relative; flex: none; touch-action: none; }
+    .uart-grip-hex::after { content: ''; position: absolute; inset: 0 2px; border-left: 1px solid var(--uart-border); }
+    .uart-grip-hex:hover::after, .uart-grip-hex.is-dragging::after { border-left: 2px solid var(--uart-brand); }
     .uart-root.is-resizing, .uart-root.is-resizing * { cursor: col-resize !important; user-select: none !important; }
-    .uart-frame { --uart-hex-w: minmax(0, 1fr); }
-    .uart-frame.has-hex.has-ascii { grid-template-columns: 84px 34px 44px var(--uart-hex-w) 5px var(--uart-ascii-w, minmax(0, 210px)); }
+    .uart-frame.has-hex.has-ascii { grid-template-columns: 84px 32px 42px var(--uart-hex-w) 5px var(--uart-ascii-w, minmax(0, 210px)); }
     .uart-frame.has-hex.has-ascii > .uart-grip-hex { grid-column: 5; }
     .uart-frame.has-hex.has-ascii > .uart-ascii { grid-column: 6; }
-    .uart-frame.has-hex.no-ascii { grid-template-columns: 84px 34px 44px minmax(0, 1fr); }
-    .uart-frame.no-hex.has-ascii { grid-template-columns: 84px 34px 44px minmax(0, 1fr); }
-    .uart-hex-toggle { font-size: 10px; color: var(--uart-ink-2); border: 1px solid var(--uart-border); background: var(--uart-surface); border-radius: 5px; padding: 0 5px; height: 18px; line-height: 16px; cursor: pointer; }
+    .uart-frame.has-hex.no-ascii,
+    .uart-frame.no-hex.has-ascii { grid-template-columns: 84px 32px 42px minmax(0, 1fr); }
+    .uart-hex-toggle {
+      font-size: 10.5px; color: var(--uart-text-2);
+      border: 1px solid var(--uart-border); background: var(--uart-surface);
+      border-radius: 4px; padding: 0 5px; height: 19px; line-height: 17px; cursor: pointer;
+    }
     .uart-hex-toggle:hover { color: var(--uart-text); border-color: var(--uart-border-strong); }
-    .uart-hex-toggle.is-off { color: var(--uart-ink-3); text-decoration: line-through; }
-    /* ── container-driven layout ──────────────────────────────────────────────
-       Viewport media queries are wrong here: the console can live in a narrow
-       floating window on a wide screen (or a wide panel on a narrow screen).
-       ResizeObserver sets these classes from the ROOT element's own width. */
+    .uart-hex-toggle.is-off { color: var(--uart-ink-3); text-decoration: line-through; background: transparent; }
+
+    /* ── Container-driven responsive layout ─────────────────────────────────── */
     .uart-root.is-narrow .uart-body,
     .uart-root.is-narrow .uart-body.is-monitor {
       grid-template-columns: minmax(0, 1fr) !important;
       grid-template-rows: auto auto minmax(0, 1fr);
     }
     .uart-root.is-narrow > .uart-body > .uart-grip { display: none; }
-    /* Narrow layout is ONE scrolling column, not a fixed three-row grid.
-       A grid row sized to the leftover space clipped the parameter card as soon as
-       the window got short ("高级参数" cut in half); letting the column scroll means
-       the rail always keeps its natural height. */
     .uart-root.is-narrow > .uart-body {
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-      min-height: 0;
-      overflow-y: auto;
-      overflow-x: hidden;
+      display: flex; flex-direction: column; gap: 0;
+      min-height: 0; overflow-y: auto; overflow-x: hidden;
     }
-    /* Percentage max-height does not resolve against a flex container whose own
-       height is content-driven, so the rail cap is a fixed 180px in narrow mode:
-       the parameter form scrolls inside itself and the tape keeps the rest.
-       min-height: 0 is required — the base rule pins min-height: max-content, and a
-       min beats a max in CSS, which silently defeated this cap. */
-    .uart-root.is-narrow .uart-rail { overflow: auto; flex: 0 1 auto; max-height: 180px; min-height: 0; }
-    /* Only the rail keeps its natural height. The main column takes the leftover
-       space and scrolls its tape internally — a fixed 420px floor made the send box
-       fall out of the floating window as soon as frames arrived. */
-    .uart-root.is-narrow > .uart-body > .uart-rail { flex: 0 1 auto; }
-    .uart-root.is-narrow .uart-main { flex: 1 1 auto; min-height: 0; }
-    /* Short containers give the telemetry row's height back to the frame tape. */
+    .uart-root.is-narrow .uart-rail {
+      overflow: auto; flex: 0 0 auto; max-height: 168px; min-height: 0;
+      border-bottom: 1px solid var(--uart-border);
+    }
+    .uart-root.is-narrow > .uart-body > .uart-rail { flex: 0 0 auto; }
+    .uart-root.is-narrow .uart-main { flex: 1 0 auto; min-height: 0; overflow: visible; }
+    .uart-root.is-narrow .uart-tape-card { flex: 1 0 auto; min-height: 280px; }
+    .uart-root.is-narrow .uart-tape-wrap { min-height: 140px; }
     .uart-root.is-short .uart-tape-meta { display: none; }
     .uart-root.is-narrow .uart-port-group { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); align-items: end; }
     .uart-root.is-narrow .uart-port-group > .uart-group-title,
-    .uart-root.is-narrow .uart-port-group > .uart-advanced { grid-column: 1 / -1; }
-    .uart-root.is-narrow .uart-port-group > .uart-button.is-block { grid-column: 1 / -1; }
-    /* Baud + encoding are a 2-up pair: give the pair its own full-width row instead
-       of letting both squeeze into one 120px grid cell (that clipped "115200"). */
-    .uart-root.is-narrow .uart-port-group > .uart-row2 { grid-column: 1 / -1; }
-    /* The port picker is the primary field: always its own full-width row. */
+    .uart-root.is-narrow .uart-port-group > .uart-advanced,
+    .uart-root.is-narrow .uart-port-group > .uart-button.is-block,
+    .uart-root.is-narrow .uart-port-group > .uart-row2,
     .uart-root.is-narrow .uart-port-group > .uart-port-field { grid-column: 1 / -1; }
     .uart-root.is-narrow .uart-signal-group { display: none; }
-    .uart-root.is-tight { padding: 12px; }
-    /* Narrow panel: the tab strip drops to its own row instead of squeezing the
-       title into a vertical sliver. */
-    .uart-root.is-tight .uart-header { flex-wrap: wrap; gap: 8px 16px; }
-    .uart-root.is-tight .uart-tabs { flex: 1 1 100%; justify-content: flex-start; }
-    .uart-root.is-tight .uart-title { font-size: 14px; }
-    /* Too small to lay out: keep a usable content width and let the host scroll it
-       horizontally, so a squeezed panel stays reachable instead of being cut. */
-    .uart-root.is-tiny {
-      padding: 8px;
-      gap: 8px;
-      overflow-x: auto;
-      overflow-y: hidden;
+    .uart-root.is-narrow .uart-drawer-grid { grid-template-columns: minmax(0, 1fr); }
+
+    .uart-root.is-tight .uart-header { height: auto; flex-wrap: wrap; padding: 6px 10px 0; gap: 6px 10px; }
+    .uart-root.is-tight .uart-head-actions { flex-wrap: wrap; gap: 6px; padding-bottom: 6px; }
+    .uart-root.is-tight .uart-tabs { flex: 1 1 100%; order: 3; overflow-x: auto; }
+    .uart-root.is-tight .uart-tab { height: 30px; padding: 0 8px; }
+    .uart-root.is-tight .uart-composer { flex-direction: column; }
+    .uart-root.is-tight .uart-send-btn { width: 100%; min-height: 32px; }
+    .uart-root.is-tight .uart-orchestrator-body > .uart-rail > .uart-orchestrator-form { grid-template-columns: minmax(0, 1fr); }
+    .uart-root.is-tight .uart-orchestrator-body > .uart-rail > .uart-orchestrator-form > .uart-button { width: 100%; }
+    .uart-root.is-tight .uart-tape-head { padding: 6px 10px; }
+    .uart-root.is-tight .uart-tape-head .uart-input { width: 92px; flex: 1 1 82px; }
+    .uart-root.is-tight .uart-vsep { display: none; }
+    .uart-root.is-tight .uart-tape-cols { display: none; }
+    .uart-root.is-tight .uart-frame,
+    .uart-root.is-tight .uart-frame.has-hex.has-ascii {
+      grid-template-columns: 74px 28px 34px minmax(0, 1fr);
+      padding-right: 10px;
     }
-    .uart-root.is-tiny > .uart-header,
-    .uart-root.is-tiny > .uart-banner,
-    .uart-root.is-tiny > .uart-body { min-width: 420px; }
-    .uart-root.is-tiny .uart-main { min-height: 180px; }
-    .uart-root.is-tiny .uart-tabs { flex-wrap: wrap; }
-    .uart-root.is-tiny { scrollbar-width: thin; scrollbar-color: var(--uart-border-strong) transparent; }
-    .uart-root.is-tiny::-webkit-scrollbar { height: 9px; width: 9px; }
-    .uart-root.is-tiny::-webkit-scrollbar-thumb { background: var(--uart-border-strong); border-radius: 5px; }
-    .uart-root.is-tiny::-webkit-scrollbar-track { background: transparent; }
-    .uart-root.is-tight .uart-frame { grid-template-columns: 72px 30px 38px minmax(0, 1fr) minmax(0, 120px); padding-right: 8px; }
-    .uart-root.is-tight .uart-tabs { order: 3; }
-    .uart-root.is-tight .uart-step { grid-template-columns: 14px minmax(0, 1fr) 64px 46px; }
+    .uart-root.is-tight .uart-frame.has-hex.has-ascii > .uart-grip-hex { display: none; }
+    .uart-root.is-tight .uart-frame.has-hex.has-ascii > .uart-ascii {
+      grid-column: 4; font-size: 11.5px; padding-top: 1px;
+      border-top: 1px dashed color-mix(in srgb, var(--uart-border) 70%, transparent);
+    }
+    .uart-root.is-tight .uart-step { grid-template-columns: 14px minmax(0, 1fr) 64px 46px 14px; padding: 5px 12px; }
     .uart-root.is-tight .uart-step-title { display: none; }
-    .uart-root.is-tight .uart-cmd { grid-template-columns: minmax(0, 1fr) auto auto; }
+    .uart-root.is-tight .uart-cmd { grid-template-columns: minmax(0, 1fr) auto auto; padding: 4px 12px; }
     .uart-root.is-tight .uart-cmd-title { display: none; }
+    .uart-root.is-tight .uart-cap-card { padding: 12px; }
+    .uart-root.is-tight .uart-plot-regex { width: 140px !important; flex: 1 1 120px; }
+
+    .uart-root.is-tiny { overflow-x: hidden; overflow-y: auto; }
+    .uart-root.is-tiny .uart-main { min-height: 220px; }
+    .uart-root.is-tiny .uart-head-actions .uart-link { font-size: 10.5px; }
     `
 
     const NS = '@local/dsh-uart'
@@ -3388,7 +5188,7 @@ window.__ModuleLoader__.load({
      * Keep every floating surface below the host's own title/status bar.
      *
      * The overlay layer starts at the very top of the window, so a window
-     * dragged to y=0 puts its title bar under DSH's chrome —the ✕and 鍋滈潬
+     * dragged to y=0 puts its title bar under DSH's chrome — the ✕ and 停靠
      * buttons become unclickable and the window cannot be closed.
      */
     const TOP_SAFE = 56
@@ -4002,7 +5802,7 @@ window.__ModuleLoader__.load({
      *
      * The chip is ALWAYS present (like the oscilloscope chip in the same row):
      * it answers "is the link alive" at a glance without owning screen space.
-     * Clicking it opens a compact receive card; 灞曞紑 moves the console here.
+     * Clicking it opens a compact receive card; 展开 moves the console here.
      */
     function DockSlot({ locale, openPanel }) {
       const zhLocale = String(locale).toLowerCase().startsWith('zh')
@@ -4152,8 +5952,8 @@ window.__ModuleLoader__.load({
 
       if (!chipEnabled) return null
 
-      // 灞曞紑 opens the console the same way the orb does —a floating window on
-      // top of the app —instead of pushing the composer row down.
+      // 展开 opens the console the same way the orb does — a floating window on
+      // top of the app — instead of pushing the composer row down.
       const toggle = () => {
         setMode('float')
         setFloatState('window')
@@ -4284,7 +6084,7 @@ window.__ModuleLoader__.load({
                       { key: `${frame.seq ?? index}`, style: { display: 'flex', gap: '8px', padding: '2px 12px', fontSize: '11px', fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace' } },
                       h('span', { style: { flex: 'none', color: 'var(--dsw-alias-label-secondary)', fontVariantNumeric: 'tabular-nums' } }, timeOf(frame.timestamp)),
                       h('span', { style: { flex: 'none', color: frame.direction === 'tx' ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-state-success-primary)' } }, frame.direction === 'tx' ? 'TX' : 'RX'),
-                      h('span', { style: { minWidth: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-all', color: 'var(--dsw-alias-label-primary)' } }, decodeFrameText(frame, decodePref)),
+                      h('span', { style: { minWidth: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-all', color: 'var(--dsw-alias-label-primary)' } }, decodeFrameText(frame, decode)),
                     ),
                   ),
             ),
@@ -4304,8 +6104,8 @@ window.__ModuleLoader__.load({
                       padding: '0',
                       cursor: 'pointer',
                       fontSize: '11px',
-                      color: decodePref.format === value ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)',
-                      fontWeight: decodePref.format === value ? 600 : 400,
+                      color: decode.format === value ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)',
+                      fontWeight: decode.format === value ? 600 : 400,
                     },
                   },
                   value === 'auto' ? (zhLocale ? '自动' : 'Auto') : value === 'text' ? (zhLocale ? '文本' : 'Text') : 'HEX',
@@ -4354,7 +6154,7 @@ window.__ModuleLoader__.load({
               type: 'button',
               onClick: () => setPeek((value) => !value),
               title: zhLocale ? '查看最近的接收数据' : 'Recent received data',
-              style: { border: '0', background: 'transparent', padding: '0', cursor: 'pointer', color: 'inherit', fontSize: '11px', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' },
+              style: { border: '0', background: 'transparent', padding: '0', cursor: 'pointer', color: 'inherit', fontSize: '11px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0, fontVariantNumeric: 'tabular-nums' },
             },
             status.label,
           ),

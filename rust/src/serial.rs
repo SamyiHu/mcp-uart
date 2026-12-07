@@ -28,6 +28,7 @@ struct Conn {
     last_activity: Option<String>,
     messages: VecDeque<SerialMessage>,
     stop: Arc<AtomicBool>,
+    pending_framing: Arc<Mutex<Option<Framing>>>,
     reader: Option<thread::JoinHandle<()>>,
 }
 
@@ -167,13 +168,15 @@ impl SerialManager {
             config.frame_start.as_deref(),
             config.frame_end.as_deref(),
         );
+        let pending_framing = Arc::new(Mutex::new(None));
         let reader = {
             let manager = Arc::clone(self);
             let id = id.clone();
             let stop = Arc::clone(&stop);
+            let pending_framing = Arc::clone(&pending_framing);
             let buffer_size = config.buffer_size;
             thread::spawn(move || {
-                manager.read_loop(id, reader_port, framing, buffer_size, stop)
+                manager.read_loop(id, reader_port, framing, pending_framing, buffer_size, stop)
             })
         };
 
@@ -198,6 +201,7 @@ impl SerialManager {
                 last_activity: None,
                 messages: VecDeque::new(),
                 stop,
+                pending_framing,
                 reader: Some(reader),
             },
         );
@@ -210,6 +214,7 @@ impl SerialManager {
         id: String,
         mut port: Box<dyn SerialPort>,
         framing: Framing,
+        pending_framing: Arc<Mutex<Option<Framing>>>,
         buffer_size: usize,
         stop: Arc<AtomicBool>,
     ) {
@@ -218,6 +223,12 @@ impl SerialManager {
         let mut chunk = [0u8; 4096];
 
         while !stop.load(Ordering::Relaxed) {
+            if let Some(next_framing) = pending_framing.lock().unwrap().take() {
+                for frame in framer.flush() {
+                    self.record(&id, &frame, buffer_size);
+                }
+                framer = Framer::new(next_framing);
+            }
             match port.read(&mut chunk) {
                 Ok(0) => {}
                 Ok(n) => {
@@ -320,10 +331,19 @@ impl SerialManager {
             length: bytes.len(),
             direction: Direction::Tx,
         };
+        let buffer_size = conn.config.buffer_size;
         conn.message_count += 1;
         conn.last_activity = Some(message.timestamp.clone());
-        conn.messages.push_back(message);
+        conn.messages.push_back(message.clone());
+        let headroom = (buffer_size / 4).max(64);
+        if conn.messages.len() > buffer_size + headroom {
+            let excess = conn.messages.len() - buffer_size;
+            conn.messages.drain(..excess);
+        }
         drop(guard);
+
+        // Fan TX frames out to subscribers (SSE, history, capture/timeline includeTx).
+        self.emit_message(message);
 
         Ok((bytes.len(), raw))
     }
@@ -366,10 +386,34 @@ impl SerialManager {
             let enc = conn.config.encoding.clone();
             redecode_messages(conn.messages.make_contiguous(), &enc);
         }
-        // Framing changes need a fresh framer; restarting the reader thread is
-        // the simple, correct way to get one.
+        // Framing changes swap the live reader loop's framer on the next tick.
+        let mut framing_changed = false;
         if let Some(v) = updates.get("protocol").and_then(|v| v.as_str()) {
-            conn.config.protocol = v.to_string();
+            if conn.config.protocol != v {
+                conn.config.protocol = v.to_string();
+                framing_changed = true;
+            }
+        }
+        if let Some(v) = updates.get("delimiter").and_then(|v| v.as_str()) {
+            conn.config.delimiter = Some(v.to_string());
+            framing_changed = true;
+        }
+        if let Some(v) = updates.get("frameStart").and_then(|v| v.as_str()) {
+            conn.config.frame_start = Some(v.to_string());
+            framing_changed = true;
+        }
+        if let Some(v) = updates.get("frameEnd").and_then(|v| v.as_str()) {
+            conn.config.frame_end = Some(v.to_string());
+            framing_changed = true;
+        }
+        if framing_changed {
+            let next = Framing::from_config(
+                &conn.config.protocol,
+                conn.config.delimiter.as_deref(),
+                conn.config.frame_start.as_deref(),
+                conn.config.frame_end.as_deref(),
+            );
+            *conn.pending_framing.lock().unwrap() = Some(next);
         }
         if let Some(v) = updates.get("baudRate").and_then(|v| v.as_u64()) {
             conn.config.baud_rate = v as u32;
@@ -386,6 +430,7 @@ impl SerialManager {
         conn.stop.store(true, Ordering::Relaxed);
         conn.port = None;
         conn.status = "closed".into();
+        self.raw_hooks.lock().unwrap().remove(id);
         if let Some(handle) = conn.reader.take() {
             drop(guard);
             let _ = handle.join();
@@ -493,6 +538,7 @@ mod tests {
             last_activity: None,
             messages: VecDeque::new(),
             stop: Arc::new(AtomicBool::new(false)),
+            pending_framing: Arc::new(Mutex::new(None)),
             reader: None,
         };
         manager.inner.lock().unwrap().insert(id.clone(), conn);
@@ -520,6 +566,7 @@ mod tests {
             last_activity: None,
             messages: VecDeque::from(vec![frame("B2E2")]),
             stop: Arc::new(AtomicBool::new(false)),
+            pending_framing: Arc::new(Mutex::new(None)),
             reader: None,
         };
         manager.inner.lock().unwrap().insert(id.clone(), conn);

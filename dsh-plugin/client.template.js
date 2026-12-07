@@ -159,7 +159,7 @@ window.__ModuleLoader__.load({
      * Keep every floating surface below the host's own title/status bar.
      *
      * The overlay layer starts at the very top of the window, so a window
-     * dragged to y=0 puts its title bar under DSH's chrome —the ✕and 鍋滈潬
+     * dragged to y=0 puts its title bar under DSH's chrome — the ✕ and 停靠
      * buttons become unclickable and the window cannot be closed.
      */
     const TOP_SAFE = 56
@@ -773,7 +773,7 @@ window.__ModuleLoader__.load({
      *
      * The chip is ALWAYS present (like the oscilloscope chip in the same row):
      * it answers "is the link alive" at a glance without owning screen space.
-     * Clicking it opens a compact receive card; 灞曞紑 moves the console here.
+     * Clicking it opens a compact receive card; 展开 moves the console here.
      */
     function DockSlot({ locale, openPanel }) {
       const zhLocale = String(locale).toLowerCase().startsWith('zh')
@@ -923,8 +923,8 @@ window.__ModuleLoader__.load({
 
       if (!chipEnabled) return null
 
-      // 灞曞紑 opens the console the same way the orb does —a floating window on
-      // top of the app —instead of pushing the composer row down.
+      // 展开 opens the console the same way the orb does — a floating window on
+      // top of the app — instead of pushing the composer row down.
       const toggle = () => {
         setMode('float')
         setFloatState('window')
@@ -1055,7 +1055,7 @@ window.__ModuleLoader__.load({
                       { key: `${frame.seq ?? index}`, style: { display: 'flex', gap: '8px', padding: '2px 12px', fontSize: '11px', fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace' } },
                       h('span', { style: { flex: 'none', color: 'var(--dsw-alias-label-secondary)', fontVariantNumeric: 'tabular-nums' } }, timeOf(frame.timestamp)),
                       h('span', { style: { flex: 'none', color: frame.direction === 'tx' ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-state-success-primary)' } }, frame.direction === 'tx' ? 'TX' : 'RX'),
-                      h('span', { style: { minWidth: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-all', color: 'var(--dsw-alias-label-primary)' } }, decodeFrameText(frame, decodePref)),
+                      h('span', { style: { minWidth: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-all', color: 'var(--dsw-alias-label-primary)' } }, decodeFrameText(frame, decode)),
                     ),
                   ),
             ),
@@ -1075,8 +1075,8 @@ window.__ModuleLoader__.load({
                       padding: '0',
                       cursor: 'pointer',
                       fontSize: '11px',
-                      color: decodePref.format === value ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)',
-                      fontWeight: decodePref.format === value ? 600 : 400,
+                      color: decode.format === value ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)',
+                      fontWeight: decode.format === value ? 600 : 400,
                     },
                   },
                   value === 'auto' ? (zhLocale ? '自动' : 'Auto') : value === 'text' ? (zhLocale ? '文本' : 'Text') : 'HEX',
@@ -1125,7 +1125,7 @@ window.__ModuleLoader__.load({
               type: 'button',
               onClick: () => setPeek((value) => !value),
               title: zhLocale ? '查看最近的接收数据' : 'Recent received data',
-              style: { border: '0', background: 'transparent', padding: '0', cursor: 'pointer', color: 'inherit', fontSize: '11px', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' },
+              style: { border: '0', background: 'transparent', padding: '0', cursor: 'pointer', color: 'inherit', fontSize: '11px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0, fontVariantNumeric: 'tabular-nums' },
             },
             status.label,
           ),

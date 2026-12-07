@@ -87,8 +87,9 @@ pub fn capture(
 
     // Optional trigger: write data at t0 (build precise timing from here).
     if let Some(send) = params.get("send") {
-        let data = send.get("data").and_then(|v| v.as_str()).unwrap_or("");
-        if !data.is_empty() {
+        if let Some(hex) = send.get("hex").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            manager.write(id, hex, Some("hex"))?;
+        } else if let Some(data) = send.get("data").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
             let encoding = send.get("encoding").and_then(|v| v.as_str());
             manager.write(id, data, encoding)?;
         }
@@ -104,7 +105,7 @@ pub fn capture(
     let include_tx = params.get("includeTx").and_then(|v| v.as_bool()).unwrap_or(false);
 
     let mut collected: Vec<(u128, SerialMessage)> = Vec::new();
-    let mut reason: &'static str = "timeout";
+    let reason: &'static str;
     let mut last_rx: Option<Instant> = None;
 
     loop {
