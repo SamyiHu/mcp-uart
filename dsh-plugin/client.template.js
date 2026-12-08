@@ -228,7 +228,7 @@ window.__ModuleLoader__.load({
         }
         return null
       })()
-      const fallback = { x: Math.max(24, window.innerWidth - 820), y: 96, w: 760, h: 560 }
+      const fallback = { x: Math.max(24, window.innerWidth - 840), y: 84, w: 780, h: 600 }
       const wanted = known ?? fallback
       // A rect saved on another monitor (or before the window shrank) must not
       // reopen off-screen: clamp it into the current viewport on every launch.

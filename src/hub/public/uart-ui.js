@@ -2475,12 +2475,18 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
    */
   let sizeObserver = null
   function applyResponsive(width, height) {
-    root.classList.toggle('is-narrow', width < 860)
+    const hasHeight = typeof height === 'number' && height > 0
+    // Wide-but-short docks/windows keep the side-by-side layout with a slimmer
+    // rail so a stacked top bar doesn't starve the frame tape vertically.
+    const wideShort = width >= 640 && hasHeight && height < 460
+    root.classList.toggle('is-narrow', !wideShort && width < 860)
+    root.classList.toggle('is-wide-short', wideShort)
     root.classList.toggle('is-tight', width < 620)
-    root.classList.toggle('is-tiny', width < 430 || (typeof height === 'number' && height < 300))
-    // Short containers (the floating window, a short dock) trade the telemetry
-    // strip for frame rows: at 520px tall the sparkline cost a whole line.
-    root.classList.toggle('is-short', typeof height === 'number' && height < 600)
+    root.classList.toggle('is-compact-composer', width < 460)
+    root.classList.toggle('is-wrap-head', width < 460 || (width < 620 && !dense))
+    root.classList.toggle('is-tiny', width < 430 || (hasHeight && height < 300))
+    root.classList.toggle('is-short', hasHeight && height < 580)
+    root.classList.toggle('is-very-short', hasHeight && height < 460)
   }
   function observeSize() {
     applyResponsive(root.clientWidth, root.clientHeight)
@@ -3684,7 +3690,7 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       pendingFrames.length = 0
       closeStream()
       root.textContent = ''
-      root.classList.remove('uart-root', 'is-embedded', 'is-narrow', 'is-tight', 'is-tiny', 'is-short', 'is-resizing')
+      root.classList.remove('uart-root', 'is-embedded', 'is-narrow', 'is-wide-short', 'is-tight', 'is-compact-composer', 'is-wrap-head', 'is-tiny', 'is-short', 'is-very-short', 'is-resizing')
     },
   }
 }
@@ -4307,7 +4313,7 @@ const CSS = `
   border-bottom: 1px solid var(--uart-border);
   background: var(--uart-surface);
 }
-.uart-root.is-embedded .uart-header { height: 36px; padding: 0 10px; gap: 10px; }
+.uart-root.is-embedded .uart-header { height: 38px; padding: 0 10px; gap: 10px; }
 .uart-root.is-embedded .uart-heading { display: none; }
 .uart-heading { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .uart-title {
@@ -4317,8 +4323,9 @@ const CSS = `
 }
 .uart-tabs {
   display: inline-flex; align-items: stretch; gap: 2px;
-  margin-bottom: -1px;
+  margin-bottom: -1px; min-width: 0; overflow-x: auto; scrollbar-width: none;
 }
+.uart-tabs::-webkit-scrollbar { display: none; }
 .uart-tab {
   position: relative; display: inline-flex; align-items: center;
   padding: 0 10px; border: 0; border-bottom: 2px solid transparent;
@@ -4332,7 +4339,7 @@ const CSS = `
   color: var(--uart-text); font-weight: 600;
   border-bottom-color: var(--uart-text);
 }
-.uart-head-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.uart-head-actions { display: flex; align-items: center; align-self: center; gap: 4px; flex-shrink: 0; }
 .uart-chip {
   display: inline-flex; align-items: center; gap: 6px;
   height: 22px; padding: 0 8px;
@@ -4810,7 +4817,7 @@ const CSS = `
 /* ── Real-time Canvas Serial Plotter ────────────────────────────────────── */
 .uart-plotter-body {
   display: flex; flex-direction: column;
-  flex: 1 1 auto; min-height: 0; min-width: 0; overflow: hidden;
+  flex: 1 1 auto; min-height: 0; min-width: 0; overflow-x: hidden; overflow-y: auto;
   background: var(--uart-surface);
 }
 .uart-plot-head { gap: 7px; }
@@ -4828,7 +4835,7 @@ const CSS = `
 .uart-plot-swatch { width: 8px; height: 8px; border-radius: 2px; flex: none; }
 .uart-plot-ch-name { font-weight: 500; color: var(--uart-text-2); }
 .uart-plot-ch-val { font-family: var(--uart-mono); font-weight: 600; font-variant-numeric: tabular-nums; }
-.uart-plot-stage { position: relative; flex: 1 1 auto; min-height: 200px; width: 100%; overflow: hidden; }
+.uart-plot-stage { position: relative; flex: 1 1 auto; min-height: 160px; width: 100%; overflow: hidden; }
 .uart-plot-canvas { display: block; width: 100%; height: 100%; }
 .uart-plot-empty { position: absolute; inset: 0; pointer-events: none; }
 
@@ -4913,7 +4920,7 @@ const CSS = `
   flex: none; width: 100%; height: auto; overflow: visible; gap: 12px;
   padding: 14px 20px; border-top: 0; border-bottom: 1px solid var(--uart-border);
 }
-.uart-orchestrator-body > .uart-main { flex: none; width: 100%; min-height: 440px; }
+.uart-orchestrator-body > .uart-main { flex: 1 0 auto; width: 100%; min-height: 300px; }
 .uart-orchestrator-body > .uart-rail > .uart-orchestrator-form {
   display: grid;
   grid-template-columns: minmax(180px, 1fr) minmax(160px, 1fr) auto;
@@ -5034,15 +5041,23 @@ const CSS = `
   min-height: 0; overflow-y: auto; overflow-x: hidden;
 }
 .uart-root.is-narrow .uart-rail {
-  overflow: auto; flex: 0 0 auto; max-height: 168px; min-height: 0;
+  overflow: visible; flex: 0 0 auto; max-height: none; min-height: 0;
+  padding: 8px 12px 10px; gap: 8px;
   border-bottom: 1px solid var(--uart-border);
 }
 .uart-root.is-narrow > .uart-body > .uart-rail { flex: 0 0 auto; }
+.uart-root.is-narrow .uart-orchestrator-body > .uart-rail { padding: 12px 14px; }
 .uart-root.is-narrow .uart-main { flex: 1 0 auto; min-height: 0; overflow: visible; }
-.uart-root.is-narrow .uart-tape-card { flex: 1 0 auto; min-height: 280px; }
-.uart-root.is-narrow .uart-tape-wrap { min-height: 140px; }
-.uart-root.is-short .uart-tape-meta { display: none; }
-.uart-root.is-narrow .uart-port-group { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); align-items: end; }
+.uart-root.is-narrow .uart-tape-card { flex: 1 0 auto; min-height: 220px; }
+.uart-root.is-narrow.is-short .uart-tape-card { flex: 1 1 168px; min-height: 168px; }
+.uart-root.is-narrow .uart-tape-wrap { min-height: 120px; }
+.uart-root.is-narrow.is-short .uart-tape-wrap { min-height: 82px; }
+.uart-root.is-narrow .uart-tape-row { gap: 4px; }
+.uart-root.is-narrow .uart-tape-head .uart-input { width: 88px; }
+.uart-root.is-narrow .uart-search-group .uart-search-input { width: 92px; }
+.uart-root.is-narrow .uart-tool-btn,
+.uart-root.is-narrow .uart-menu-btn { padding: 0 6px; }
+.uart-root.is-narrow .uart-port-group { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); align-items: end; gap: 6px; }
 .uart-root.is-narrow .uart-port-group > .uart-group-title,
 .uart-root.is-narrow .uart-port-group > .uart-advanced,
 .uart-root.is-narrow .uart-port-group > .uart-button.is-block,
@@ -5050,19 +5065,47 @@ const CSS = `
 .uart-root.is-narrow .uart-port-group > .uart-port-field { grid-column: 1 / -1; }
 .uart-root.is-narrow .uart-signal-group { display: none; }
 .uart-root.is-narrow .uart-drawer-grid { grid-template-columns: minmax(0, 1fr); }
+.uart-root.is-narrow .uart-plot-regex { width: auto !important; flex: 1 1 140px; min-width: 110px; max-width: 100%; }
 
-.uart-root.is-tight .uart-header { height: auto; flex-wrap: wrap; padding: 6px 10px 0; gap: 6px 10px; }
-.uart-root.is-tight .uart-head-actions { flex-wrap: wrap; gap: 6px; padding-bottom: 6px; }
-.uart-root.is-tight .uart-tabs { flex: 1 1 100%; order: 3; overflow-x: auto; }
-.uart-root.is-tight .uart-tab { height: 30px; padding: 0 8px; }
-.uart-root.is-tight .uart-composer { flex-direction: column; }
-.uart-root.is-tight .uart-send-btn { width: 100%; min-height: 32px; }
+.uart-root.is-wide-short .uart-body.is-monitor { grid-template-columns: 204px 1px minmax(0, 1fr); }
+.uart-root.is-wide-short .uart-rail { padding: 10px; gap: 10px; }
+.uart-root.is-wide-short .uart-port-group { gap: 6px; }
+.uart-root.is-wide-short .uart-group + .uart-group { padding-top: 10px; }
+.uart-root.is-wide-short .uart-orchestrator-body > .uart-rail { padding: 10px 14px; gap: 8px; }
+
+.uart-root.is-short .uart-send-card { padding: 8px 10px; gap: 6px; }
+.uart-root.is-short .uart-textarea { min-height: 34px; padding: 5px 8px; }
+.uart-root.is-short .uart-send-btn { min-height: 34px; }
+.uart-root.is-short .uart-drawer { max-height: min(210px, 42vh); overflow-y: auto; }
+.uart-root.is-short .uart-plot-stage { min-height: 130px; }
+.uart-root.is-short .uart-cap-card { padding: 12px 14px; gap: 12px; }
+.uart-root.is-short .uart-capture-output { min-height: 96px; }
+.uart-root.is-short .uart-empty { padding: 10px 14px; gap: 4px; }
+.uart-root.is-very-short .uart-tape-meta { display: none; }
+.uart-root.is-very-short .uart-hint { display: none; }
+.uart-root.is-very-short .uart-empty { padding: 8px 12px; gap: 3px; }
+.uart-root.is-very-short .uart-empty svg { width: 20px; height: 20px; }
+
+.uart-root.is-wrap-head .uart-header { height: auto; flex-wrap: wrap; padding: 6px 10px 0; gap: 6px 10px; }
+.uart-root.is-wrap-head .uart-head-actions { flex-wrap: wrap; gap: 6px; padding-bottom: 6px; }
+.uart-root.is-wrap-head .uart-tabs { flex: 1 1 100%; order: 3; overflow-x: auto; }
+.uart-root.is-wrap-head .uart-tab { height: 30px; padding: 0 8px; }
+
+.uart-root.is-compact-composer .uart-composer { flex-direction: column; }
+.uart-root.is-compact-composer .uart-send-btn { width: 100%; min-height: 32px; }
+
+.uart-root.is-tight .uart-composer-foot { gap: 6px 8px; }
+.uart-root.is-tight .uart-send-btn { min-width: 76px; }
 .uart-root.is-tight .uart-orchestrator-body > .uart-rail > .uart-orchestrator-form { grid-template-columns: minmax(0, 1fr); }
 .uart-root.is-tight .uart-orchestrator-body > .uart-rail > .uart-orchestrator-form > .uart-button { width: 100%; }
 .uart-root.is-tight .uart-tape-head { padding: 6px 10px; }
 .uart-root.is-tight .uart-tape-head .uart-input { width: 92px; flex: 1 1 82px; }
 .uart-root.is-tight .uart-vsep { display: none; }
 .uart-root.is-tight .uart-tape-cols { display: none; }
+.uart-root.is-tight .uart-history-head {
+  grid-template-columns: 74px 28px 34px minmax(0, 1fr);
+  padding: 5px 10px;
+}
 .uart-root.is-tight .uart-frame,
 .uart-root.is-tight .uart-frame.has-hex.has-ascii {
   grid-template-columns: 74px 28px 34px minmax(0, 1fr);
@@ -5078,9 +5121,11 @@ const CSS = `
 .uart-root.is-tight .uart-cmd { grid-template-columns: minmax(0, 1fr) auto auto; padding: 4px 12px; }
 .uart-root.is-tight .uart-cmd-title { display: none; }
 .uart-root.is-tight .uart-cap-card { padding: 12px; }
-.uart-root.is-tight .uart-plot-regex { width: 140px !important; flex: 1 1 120px; }
+.uart-root.is-tight .uart-cap-field.is-wide { grid-column: 1 / -1; }
+.uart-root.is-tight .uart-plot-regex { width: auto !important; flex: 1 1 120px; min-width: 100px; max-width: 100%; }
 
 .uart-root.is-tiny { overflow-x: hidden; overflow-y: auto; }
 .uart-root.is-tiny .uart-main { min-height: 220px; }
+.uart-root.is-tiny .uart-cap-grid { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
 .uart-root.is-tiny .uart-head-actions .uart-link { font-size: 10.5px; }
 `
