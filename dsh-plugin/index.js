@@ -256,7 +256,7 @@ export function apply(ctx, config) {
     return () => { cancelled = true }
   }, 'dsh-uart: agent pref')
 
-  // The tool layer is its own row (`mcp-uart/tools`) so the plugin page
+  // The tool layer is its own row (`serialkit/tools`) so the plugin page
   // can switch it independently; it is not mounted here, or the tools would
   // register twice.
 

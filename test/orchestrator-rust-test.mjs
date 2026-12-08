@@ -153,7 +153,7 @@ try {
     const res = await fetch(`${base}/static/../../../package.json`)
     assert(res.status === 403 || res.status === 404, `expected 403/404 on traversal, got ${res.status}`)
     const text = await res.text()
-    assert(!text.includes('"mcp-uart"'), 'traversal must never leak package.json')
+    assert(!text.includes('"serialkit"'), 'traversal must never leak package.json')
   })
 
   await check('serial operational routes enforce 400/409 when idle', async () => {

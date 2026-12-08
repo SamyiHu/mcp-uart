@@ -109,7 +109,7 @@ vm.runInContext(read('dsh-plugin/client.js'), sandbox, { filename: 'dsh-plugin/c
 
 check('client.js is a single loaded module with no dynamic import', () => {
   assert.ok(loaded, 'window.__ModuleLoader__.load was never called')
-  assert.equal(loaded.id, 'mcp-uart')
+  assert.equal(loaded.id, 'serialkit')
   assert.ok(!/\bimport\s*\(/.test(read('dsh-plugin/client.js')), 'dynamic import() would be refused on dsh-app://')
 })
 
@@ -127,59 +127,11 @@ check('apply() registers the panel, the float slot and the settings section', ()
   for (const entry of registrations) assert.equal(typeof entry.component, 'function', `${entry.options.name} has no component`)
 })
 
-check('settings section renders both placements and switches one', () => {
+check('settings section renders switches and toggles the floating orb independently', () => {
   const section = registrations.find((entry) => entry.options.name === 'settings.section')
   const props = section.options.inject()
   assert.equal(typeof props.locale, 'string')
   assert.equal(typeof props.t, 'function')
-
-  const render = (node) => {
-    if (node === null || node === undefined || typeof node !== 'object') return node
-    if (Array.isArray(node)) return node.map(render)
-    if (typeof node.type === 'function') return render(node.type(node.props))
-    return { ...node, props: { ...node.props, children: (node.props.children ?? []).map(render) } }
-  }
-  const textOf = (node) => {
-    if (typeof node === 'string' || typeof node === 'number') return String(node)
-    if (!node || typeof node !== 'object') return ''
-    if (Array.isArray(node)) return node.map(textOf).join('')
-    return textOf(node.props?.children ?? [])
-  }
-  const cardsOf = (tree) => {
-    const found = []
-    const walk = (node) => {
-      if (!node || typeof node !== 'object') return
-      if (Array.isArray(node)) return node.forEach(walk)
-      // Placement cards carry an explicit marker; the decode row's format
-      // buttons are aria-pressed as well but are not placements.
-      if (node.type === 'button' && node.props?.['data-uart-placement'] === 'true') found.push(node)
-      ;(node.props?.children ?? []).forEach(walk)
-    }
-    walk(tree)
-    return found
-  }
-
-  const first = render(section.component(props))
-  const text = textOf(first)
-  for (const key of ['#settingsTitle', '#optionPanel', '#optionFloat']) {
-    assert.ok(text.includes(key), `settings section is missing ${key}`)
-  }
-  const cards = cardsOf(first)
-  assert.equal(cards.length, 2, 'expected two placement cards')
-  assert.equal(cards[0].props['aria-pressed'], 'true', 'panel placement should start selected')
-  assert.equal(cards[1].props['aria-pressed'], 'false')
-
-  cards[1].props.onClick()
-  assert.equal(store.get('dsh-uart.display-mode'), 'float', 'choosing the float placement must persist')
-
-  const second = cardsOf(render(section.component(props)))
-  assert.equal(second[0].props['aria-pressed'], 'false')
-  assert.equal(second[1].props['aria-pressed'], 'true', 'the choice must be reflected on the next render')
-})
-
-check('settings section offers the Agent tool switch', () => {
-  const section = registrations.find((entry) => entry.options.name === 'settings.section')
-  const props = section.options.inject()
 
   const render = (node) => {
     if (node === null || node === undefined || typeof node !== 'object') return node
@@ -205,12 +157,46 @@ check('settings section offers the Agent tool switch', () => {
     return found
   }
 
-  const tree = render(section.component(props))
-  const text = textOf(tree)
-  assert.ok(text.includes('#optionAgentTool'), 'the Agent tool switch must be described in settings')
-  const switches = switchesOf(tree)
-  assert.equal(switches.length, 3, `expected three switches (agent, dock chip, follow), got ${switches.length}`)
-  assert.equal(typeof switches[0].props.onClick, 'function', 'the Agent switch must be operable')
+  const first = render(section.component(props))
+  const text = textOf(first)
+  for (const key of ['#settingsTitle', '#optionFloat', '#optionAgentTool']) {
+    assert.ok(text.includes(key), `settings section is missing ${key}`)
+  }
+  const switches = switchesOf(first)
+  assert.equal(switches.length, 4, `expected four switches (float orb, agent, dock chip, follow), got ${switches.length}`)
+  const floatSwitch = switches[0]
+  assert.equal(floatSwitch.props['aria-checked'], 'true', 'floating orb should default to enabled')
+
+  floatSwitch.props.onClick()
+  assert.equal(store.get('dsh-uart.float-enabled'), '0', 'disabling floating orb must persist')
+  const afterDisable = switchesOf(render(section.component(props)))
+  assert.equal(afterDisable[0].props['aria-checked'], 'false')
+
+  afterDisable[0].props.onClick()
+  assert.equal(store.get('dsh-uart.float-enabled'), '1', 're-enabling floating orb must persist')
+})
+
+check('main panel stays mounted regardless of floating orb state', () => {
+  const main = registrations.find((entry) => entry.options.name === 'main')
+  const floatSlot = registrations.find((entry) => entry.options.name === 'shell.overlay')
+  const render = (node) => {
+    if (node === null || node === undefined || typeof node !== 'object') return node
+    if (Array.isArray(node)) return node.map(render)
+    if (typeof node.type === 'function') return render(node.type(node.props))
+    return { ...node, props: { ...node.props, children: (node.props.children ?? []).map(render) } }
+  }
+  const panelTree = render(main.component({ locale: 'zh-CN' }))
+  assert.ok(panelTree && panelTree.type === 'div', 'PanelHost must always mount the console container')
+
+  store.set('dsh-uart.float-enabled', '1')
+  const orbTree = render(floatSlot.component({ locale: 'zh-CN' }))
+  assert.ok(orbTree !== null, 'FloatSlot renders orb when enabled')
+})
+
+check('dual-instance guards exist for responder and repeat-send', () => {
+  const ui = read('src/hub/public/uart-ui.js')
+  assert.match(ui, /__uartResponderSeen/, 'uart-ui must deduplicate responder triggers across open views')
+  assert.match(ui, /__uartAutoOwners/, 'uart-ui must coordinate repeat-send timer ownership across views')
 })
 
 check('the float window rect is clamped into the current viewport', () => {

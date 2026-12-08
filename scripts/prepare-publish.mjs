@@ -34,6 +34,7 @@ const STAGE_ENTRIES = [
   'README.md',
   'README.zh-CN.md',
   'LICENSE',
+  'locale',
   'dsh-plugin/index.js',
   'dsh-plugin/hub-host.js',
   'dsh-plugin/client.js',
@@ -53,7 +54,7 @@ for (const entry of STAGE_ENTRIES) {
 }
 
 const optionalDependencies = {}
-for (const platform of PLATFORMS) optionalDependencies[`mcp-uart-uartd-${platform}`] = version
+for (const platform of PLATFORMS) optionalDependencies[`serialkit-uartd-${platform}`] = version
 
 const manifest = {
   ...pkg,
@@ -79,6 +80,6 @@ console.log(`staged ${OUT}`)
 console.log(`  version: ${version}`)
 console.log(`  optionalDependencies:`)
 for (const name of Object.keys(optionalDependencies)) {
-  const built = existsSync(join(ROOT, 'packages', name.replace('mcp-uart-uartd-', ''), 'package.json'))
+  const built = existsSync(join(ROOT, 'packages', name.replace('serialkit-uartd-', ''), 'package.json'))
   console.log(`    ${name}@${version}${built ? ' (built)' : ' (missing: run npm run pack:platform on that OS)'}`)
 }

@@ -1,7 +1,6 @@
-# mcp-uart
+# SerialKit (`serialkit`)
 
-Serial console and MCP server for AI agents — talk to UART devices, and watch
-every byte while the agent does it.
+Cross-harness Serial workbench and MCP server for AI agents — works as a DSH plugin, standalone Web console, or MCP server sharing one live serial session.
 
 [中文说明](README.zh-CN.md)
 
@@ -16,7 +15,13 @@ The runtime is a native Rust daemon (`uartd`) with zero Node runtime dependencie
 ## Install
 
 ```bash
-npm install -g mcp-uart
+npm install -g serialkit
+```
+
+Inside DSH (DeepSeek Harness):
+
+```bash
+dsh plugin --profile desktop add serialkit
 ```
 
 The daemon ships as one small package per platform (`optionalDependencies`), so
@@ -24,9 +29,9 @@ nothing is compiled on install.
 
 | Platform | Package |
 |---|---|
-| Windows x64 | `mcp-uart-uartd-win32-x64` |
-| Linux x64 / arm64 (static) | `mcp-uart-uartd-linux-*` |
-| macOS Intel / Apple silicon | `mcp-uart-uartd-darwin-*` |
+| Windows x64 | `serialkit-uartd-win32-x64` |
+| Linux x64 / arm64 (static) | `serialkit-uartd-linux-*` |
+| macOS Intel / Apple silicon | `serialkit-uartd-darwin-*` |
 
 From source: `npm run build && npm run build:rust`.
 
@@ -37,7 +42,7 @@ Linux needs serial permission: `sudo usermod -aG dialout $USER`, then log in aga
 ```json
 {
   "mcpServers": {
-    "uart": { "command": "mcp-uart", "args": [] }
+    "serial": { "command": "serialkit", "args": [] }
   }
 }
 ```
@@ -45,7 +50,7 @@ Linux needs serial permission: `sudo usermod -aG dialout $USER`, then log in aga
 Web console without an MCP client:
 
 ```bash
-mcp-uart-hub --port 8787     # open http://127.0.0.1:8787
+serialkit-hub --port 8787     # open http://127.0.0.1:8787
 ```
 
 ## Tools

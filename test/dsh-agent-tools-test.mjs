@@ -141,10 +141,10 @@ await check('bundle mounts one row, embeds the tools, and has no MCP row', async
   const patch = await readFile(join(root, 'dsh-plugin', 'cordis.patch.yml'), 'utf8')
   const host = await readFile(join(root, 'dsh-plugin', 'index.js'), 'utf8')
   assert(!/dsh-mcp-client/.test(patch), 'patch must not mount an MCP client row')
-  assert(/name: 'mcp-uart'/.test(patch), 'bundle must mount the panel plugin')
+  assert(/name: 'serialkit'/.test(patch), 'bundle must mount the panel plugin')
   // A second row inside the same bundle has no display title in the plugin page
   // (it renders as a file URL), so the tools are mounted as a child instead.
-  assert(/name: 'mcp-uart\/tools'/.test(patch), 'tools must be its own subpath row')
+  assert(/name: 'serialkit\/tools'/.test(patch), 'tools must be its own subpath row')
   assert(!/applyAgentTools/.test(host), 'panel plugin must not mount the tools itself (they are a separate row)')
 })
 

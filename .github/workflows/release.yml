@@ -130,7 +130,7 @@ jobs:
           files: |
             artifacts/*/uartd-*.zip
             artifacts/*/uartd-*.tar.gz
-            dist/mcp-uart-*.tgz
+            dist/serialkit-*.tgz
           generate_release_notes: true
           fail_on_unmatched_files: true
 

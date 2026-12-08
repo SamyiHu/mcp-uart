@@ -13,7 +13,7 @@
  * window on `shell.overlay`; the choice persists per client.
  */
 window.__ModuleLoader__.load({
-  id: 'mcp-uart',
+  id: 'serialkit',
   factory(require) {
     const React = require('react')
     const h = React.createElement
@@ -21,7 +21,7 @@ window.__ModuleLoader__.load({
 
     //__UART_UI__
 
-    const NS = 'mcp-uart'
+    const NS = 'serialkit'
     const PANEL_ID = 'uart'
     const FLOAT_ID = 'uart-float'
     const DOCK_ID = 'uart-dock'
@@ -32,11 +32,11 @@ window.__ModuleLoader__.load({
     const FOLLOW_KEY = 'dsh-uart.dock-follow'
     const ROUTE = 'uart'
 
-    const zh = { nav: '串口', title: '串口调试', float: '悬浮窗', dock: '停靠到工作区', close: '关闭', parkedTitle: '串口控制台在悬浮窗中', parkedBody: '关闭悬浮窗，或点「停靠到工作区」把控制台放回这里。', openFloat: '打开悬浮窗', settingsTitle: '串口控制台', settingsBody: '选择控制台显示的位置。改动会立即生效，并记住到下次启动。', optionPanel: '工作区面板', optionPanelBody: '控制台占用串口面板的主区域。', optionFloat: '悬浮球', optionFloatBody: '右下角显示一个串口圆球：鼠标碰上去展开成胶囊，点击展开完整控制台。', optionDockChip: '底栏状态条', optionDockChipBody: '在输入框下方显示一行串口状态（连接、波特率、帧率），点「展开」以悬浮窗打开控制台。', optionAgentTool: 'Agent 工具', optionAgentToolBody: '允许 Agent 调用串口工具（uart_serial / uart_orchestrator / uart_view）。关闭后模型侧没有任何串口工具，面板照常可用。', optionDockFollow: '自动滚到最新', optionDockFollowBody: '底栏预览有新数据时自动滚到底部；向上翻看旧数据时暂停，滚回底部后恢复。', decodeTitle: '数据解码', decodeBody: '底栏预览按这个偏好显示接收数据；编码只影响显示，不会重连串口。', decodeAuto: '自动', decodeText: '文本', decodeHex: 'HEX', optionCurrent: '当前' }
-    const en = { nav: 'UART', title: 'Serial console', float: 'Float', dock: 'Dock to panel', close: 'Close', parkedTitle: 'The console is in a floating window', parkedBody: 'Close the floating window, or dock it back into this panel.', openFloat: 'Open floating window', settingsTitle: 'Serial console', settingsBody: 'Choose where the console lives. Changes apply immediately and are remembered across launches.', optionPanel: 'Workspace panel', optionPanelBody: 'The console fills the UART panel area.', optionFloat: 'Floating orb', optionFloatBody: 'A small serial orb sits at the bottom right: hover it for a capsule, click it to open the full console.', optionDockChip: 'Dock status row', optionDockChipBody: 'Shows one compact serial line under the composer (link, baud, frame rate); Expansion opens the console right there.', optionAgentTool: 'Agent tools', optionAgentToolBody: 'Lets the Agent call the serial tools (uart_serial / uart_orchestrator / uart_view). Off removes every serial tool from the model; the panel keeps working.', optionDockFollow: 'Follow newest data', optionDockFollowBody: 'Scrolls the dock preview to the newest frame. Pauses while you scroll up, resumes when you return to the bottom.', decodeTitle: 'Data decoding', decodeBody: 'The dock preview decodes received bytes with this preference. The encoding only affects display; it never reconnects the port.', decodeAuto: 'Auto', decodeText: 'Text', decodeHex: 'HEX', optionCurrent: 'Current' }
+    const zh = { nav: '串口', title: '串口调试', float: '悬浮窗', hideOrb: '隐藏', close: '关闭', settingsTitle: '串口控制台', settingsBody: '工作区面板始终保留在左侧导航，以下开关可单独启用右下角悬浮球、底栏状态条和 Agent 工具（改动立即生效）。', optionFloat: '右下角悬浮球', optionFloatBody: '在右下角常驻一个轻量串口圆球，不占用主面板；悬停展开胶囊，点击在任意页面上方弹出悬浮控制台。', optionDockChip: '底栏状态条', optionDockChipBody: '在输入框下方显示一行串口状态（连接、波特率、帧率），点「展开」以悬浮窗打开控制台。', optionAgentTool: 'Agent 工具', optionAgentToolBody: '允许 Agent 调用串口工具（uart_serial / uart_orchestrator / uart_view）。关闭后模型侧没有任何串口工具，面板照常可用。', optionDockFollow: '自动滚到最新', optionDockFollowBody: '底栏预览有新数据时自动滚到底部；向上翻看旧数据时暂停，滚回底部后恢复。', decodeTitle: '数据解码', decodeBody: '底栏预览按这个偏好显示接收数据；编码只影响显示，不会重连串口。', decodeAuto: '自动', decodeText: '文本', decodeHex: 'HEX' }
+    const en = { nav: 'Serial', title: 'Serial console', float: 'Float', hideOrb: 'Hide', close: 'Close', settingsTitle: 'Serial console', settingsBody: 'The workspace panel stays available in the sidebar. Toggle the bottom-right floating orb, dock status row, and Agent tools independently.', optionFloat: 'Floating orb', optionFloatBody: 'Keep a lightweight serial orb at the bottom right alongside the main panel; hover for a capsule, click to open a floating console over any page.', optionDockChip: 'Dock status row', optionDockChipBody: 'Shows one compact serial line under the composer (link, baud, frame rate); Expand opens a floating console.', optionAgentTool: 'Agent tools', optionAgentToolBody: 'Lets the Agent call the serial tools (uart_serial / uart_orchestrator / uart_view). Off removes every serial tool from the model; the panel keeps working.', optionDockFollow: 'Follow newest data', optionDockFollowBody: 'Scrolls the dock preview to the newest frame. Pauses while you scroll up, resumes when you return to the bottom.', decodeTitle: 'Data decoding', decodeBody: 'The dock preview decodes received bytes with this preference. The encoding only affects display; it never reconnects the port.', decodeAuto: 'Auto', decodeText: 'Text', decodeHex: 'HEX' }
 
-    // ── placement store (panel | float) ────────────────────────────────────
-    const MODE_KEY = 'dsh-uart.display-mode'
+    // ── independent floating orb store ─────────────────────────────────────
+    const FLOAT_ENABLED_KEY = 'dsh-uart.float-enabled'
     const RECT_KEY = 'dsh-uart.float-rect'
     const FLOAT_STATE_KEY = 'dsh-uart.float-state'
     const BUBBLE_POS_KEY = 'dsh-uart.bubble-pos'
@@ -56,13 +56,27 @@ window.__ModuleLoader__.load({
       }
     }
 
-    const storedMode = readStorage(MODE_KEY, 'panel')
-    const placement = {
-      // panel = workspace page · float = orb/window · dock = under the composer
-      // 'dock' was a third placement in an earlier build; the console now opens
-      // as the floating window instead, so an old stored value maps to panel.
-      mode: storedMode === 'float' ? 'float' : 'panel',
+    const floatOrb = {
+      // Main panel is always mounted in sidebar/main; the orb is an independent
+      // quick-access overlay (default on, collapsed to a tiny orb at zero cost).
+      enabled: readStorage(FLOAT_ENABLED_KEY, '1') !== '0',
       listeners: new Set(),
+    }
+    function setFloatEnabled(next) {
+      if (floatOrb.enabled === next) return
+      floatOrb.enabled = next
+      writeStorage(FLOAT_ENABLED_KEY, next ? '1' : '0')
+      if (!next) setFloatState('bubble')
+      for (const listener of [...floatOrb.listeners]) listener()
+    }
+    function useFloatEnabled() {
+      const [, bump] = useState(0)
+      useEffect(() => {
+        const listener = () => bump((value) => value + 1)
+        floatOrb.listeners.add(listener)
+        return () => floatOrb.listeners.delete(listener)
+      }, [])
+      return [floatOrb.enabled, setFloatEnabled]
     }
 
     /**
@@ -111,24 +125,6 @@ window.__ModuleLoader__.load({
         return () => dockFollow.listeners.delete(listener)
       }, [])
       return [dockFollow.enabled, setDockFollow]
-    }
-    function setMode(next) {
-      if (placement.mode === next) return
-      placement.mode = next
-      writeStorage(MODE_KEY, next)
-      // Entering floating mode always lands on the orb, never straight into the
-      // full window: the orb is the resting state of that mode.
-      if (next === 'float') setFloatState('bubble')
-      for (const listener of [...placement.listeners]) listener()
-    }
-    function useMode() {
-      const [, bump] = useState(0)
-      useEffect(() => {
-        const listener = () => bump((value) => value + 1)
-        placement.listeners.add(listener)
-        return () => placement.listeners.delete(listener)
-      }, [])
-      return [placement.mode, setMode]
     }
 
     /** Resting shape of floating mode: a small orb, or the full console window. */
@@ -596,7 +592,10 @@ window.__ModuleLoader__.load({
         return () => window.removeEventListener('resize', onResize)
       }, [clamp])
 
-      const dock = () => setMode('panel')
+      const hideOrb = () => {
+        setFloatState('bubble')
+        setFloatEnabled(false)
+      }
       const collapse = () => setFloatState('bubble')
 
       return h(
@@ -643,7 +642,7 @@ window.__ModuleLoader__.load({
           h('span', { style: { width: '8px', height: '8px', borderRadius: '50%', background: 'var(--dsw-alias-brand-primary)' } }),
           h('span', { style: { fontSize: '12px', fontWeight: 600 } }, zhLocale ? '串口调试' : 'Serial console'),
           h('span', { style: { flex: '1 1 auto' } }),
-          h(LinkButton, { onClick: dock, title: zhLocale ? '停靠到工作区' : 'Dock to panel' }, zhLocale ? '停靠' : 'Dock'),
+          h(LinkButton, { onClick: hideOrb, title: zhLocale ? '隐藏右下角悬浮球（可在设置中重新开启）' : 'Hide the floating orb (re-enable in Settings)' }, zhLocale ? '隐藏' : 'Hide'),
           h(LinkButton, { onClick: collapse, title: zhLocale ? '收起为右下角圆球' : 'Collapse to the orb' }, '×'),
         ),
         h('div', { style: { flex: '1 1 auto', minHeight: 0, minWidth: 0, width: '100%', display: 'flex', flexDirection: 'column' } }, h(ConsoleMount, { locale, actions: NO_ACTIONS, dense: true })),
@@ -653,62 +652,22 @@ window.__ModuleLoader__.load({
     // ── panel carrier ──────────────────────────────────────────────────────
     function PanelHost({ locale }) {
       const zhLocale = String(locale).toLowerCase().startsWith('zh')
-      const [mode, setModeNow] = useMode()
       const actions = useRef(null)
       if (actions.current === null) {
         actions.current = [
-          domAction(zhLocale ? '悬浮窗' : 'Float', zhLocale ? '在悬浮窗中打开' : 'Open in a floating window', () => setMode('float')),
+          domAction(zhLocale ? '悬浮窗' : 'Float', zhLocale ? '同时打开悬浮窗' : 'Open floating window', () => {
+            setFloatEnabled(true)
+            setFloatState('window')
+          }),
         ]
       }
-
-      if (mode === 'float') {
-        return h(
-          'div',
-          { style: { height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '24px' } },
-          h(
-            'div',
-            { style: { maxWidth: '420px', textAlign: 'center', display: 'flex', flexDirection: 'column', gap: '8px' } },
-            h(
-              'div',
-              { style: { fontSize: '13px', fontWeight: 600 } },
-              zhLocale ? '控制台已收起为右下角圆球' : 'The console is collapsed into the orb at the bottom right',
-            ),
-            h(
-              'div',
-              { style: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' } },
-              zhLocale ? '点右下角圆球展开控制台；也可以直接停靠回这里。' : 'Click the orb at the bottom right to open it, or dock it back here.',
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => setModeNow('panel'),
-                style: {
-                  alignSelf: 'center',
-                  marginTop: '4px',
-                  height: '28px',
-                  padding: '0 12px',
-                  borderRadius: '8px',
-                  border: '1px solid var(--dsw-alias-border-l2)',
-                  background: 'var(--dsw-alias-bg-base)',
-                  color: 'var(--dsw-alias-label-primary)',
-                  fontSize: '12px',
-                  cursor: 'pointer',
-                },
-              },
-              zhLocale ? '停靠到工作区' : 'Dock to panel',
-            ),
-          ),
-        )
-      }
-
       return h(ConsoleMount, { locale, actions: actions.current })
     }
 
     function FloatSlot({ locale }) {
-      const [mode] = useMode()
+      const [floatEnabled] = useFloatEnabled()
       const [shape] = useFloatState()
-      if (mode !== 'float') return null
+      if (!floatEnabled) return null
       return shape === 'window' ? h(FloatingWindow, { locale }) : h(BubbleOrb, { locale })
     }
 
@@ -777,7 +736,6 @@ window.__ModuleLoader__.load({
      */
     function DockSlot({ locale, openPanel }) {
       const zhLocale = String(locale).toLowerCase().startsWith('zh')
-      const [mode] = useMode()
       const [chipEnabled] = useDockChip()
       const [status, setStatus] = useState({ connected: false, label: '', rate: 0 })
       const [peek, setPeek] = useState(false)
@@ -924,16 +882,13 @@ window.__ModuleLoader__.load({
       if (!chipEnabled) return null
 
       // 展开 opens the console the same way the orb does — a floating window on
-      // top of the app — instead of pushing the composer row down.
+      // top of the app — without taking away the workspace panel.
       const toggle = () => {
-        setMode('float')
+        setFloatEnabled(true)
         setFloatState('window')
       }
 
-      const goPanel = () => {
-        setMode('panel')
-        openPanel()
-      }
+      const goPanel = () => openPanel()
 
       const dot = h('span', {
         style: {
@@ -1149,70 +1104,8 @@ window.__ModuleLoader__.load({
     }
 
     // ── settings section ───────────────────────────────────────────────────
-    /** One placement choice; radio semantics carried by aria-pressed. */
-    function PlacementCard({ active, title, body, badge, onSelect }) {
-      return h(
-        'button',
-        {
-          type: 'button',
-          // Stable marker: the settings page also contains aria-pressed buttons
-          // (the decode format row), so tests and tooling need a way to tell
-          // the placement cards apart.
-          'data-uart-placement': 'true',
-          'aria-pressed': active ? 'true' : 'false',
-          onClick: onSelect,
-          style: {
-            display: 'flex',
-            flexDirection: 'column',
-            alignItems: 'stretch',
-            gap: '4px',
-            padding: '10px 12px',
-            textAlign: 'left',
-            font: 'inherit',
-            cursor: 'pointer',
-            borderRadius: '10px',
-            border: active ? '1px solid var(--dsw-alias-brand-primary)' : '1px solid var(--dsw-alias-border-l1)',
-            background: active ? 'var(--dsw-alias-bg-layer-2)' : 'transparent',
-            color: 'var(--dsw-alias-label-primary)',
-          },
-        },
-        h(
-          'span',
-          { style: { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 600 } },
-          h('span', {
-            style: {
-              width: '10px',
-              height: '10px',
-              flex: 'none',
-              borderRadius: '50%',
-              border: '1px solid var(--dsw-alias-border-l2)',
-              background: active ? 'var(--dsw-alias-brand-primary)' : 'transparent',
-            },
-          }),
-          title,
-          badge === undefined
-            ? null
-            : h(
-                'span',
-                {
-                  style: {
-                    fontSize: '10px',
-                    fontWeight: 500,
-                    padding: '1px 6px',
-                    borderRadius: '999px',
-                    color: 'var(--dsw-alias-label-secondary)',
-                    background: 'var(--dsw-alias-bg-layer-2)',
-                  },
-                },
-                badge,
-              ),
-        ),
-        h('span', { style: { fontSize: '12px', lineHeight: '1.5', color: 'var(--dsw-alias-label-secondary)' } }, body),
-      )
-    }
-
     /** Preference row: title + description on the left, pill switch on the right. */
-    function ToggleRow({ title, description, checked, onChange }) {
+    function ToggleRow({ title, description, checked, onChange, testId }) {
       return h(
         'div',
         {
@@ -1235,6 +1128,7 @@ window.__ModuleLoader__.load({
           {
             type: 'button',
             role: 'switch',
+            'data-uart-switch': testId,
             'aria-checked': checked ? 'true' : 'false',
             onClick: () => onChange(!checked),
             style: {
@@ -1265,7 +1159,7 @@ window.__ModuleLoader__.load({
     }
 
     function UartSettingsSection({ locale, t: tr }) {
-      const [mode] = useMode()
+      const [floatEnabled, setFloat] = useFloatEnabled()
       const [chip, setChip] = useDockChip()
       const [follow, setFollow] = useDockFollow()
       const [agent, setAgent] = useAgentTool()
@@ -1278,37 +1172,29 @@ window.__ModuleLoader__.load({
           { style: { fontSize: '12px', lineHeight: '1.6', color: 'var(--dsw-alias-label-secondary)' } },
           tr('settingsBody'),
         ),
-        h(
-          'div',
-          { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
-          h(PlacementCard, {
-            active: mode === 'panel',
-            title: tr('optionPanel'),
-            body: tr('optionPanelBody'),
-            badge: mode === 'panel' ? tr('optionCurrent') : undefined,
-            onSelect: () => setMode('panel'),
-          }),
-          h(PlacementCard, {
-            active: mode === 'float',
-            title: tr('optionFloat'),
-            body: tr('optionFloatBody'),
-            badge: mode === 'float' ? tr('optionCurrent') : undefined,
-            onSelect: () => setMode('float'),
-          }),
-        ),
         h(ToggleRow, {
+          testId: 'float',
+          title: tr('optionFloat'),
+          description: tr('optionFloatBody'),
+          checked: floatEnabled,
+          onChange: setFloat,
+        }),
+        h(ToggleRow, {
+          testId: 'agent',
           title: tr('optionAgentTool'),
           description: tr('optionAgentToolBody'),
           checked: agent,
           onChange: setAgent,
         }),
         h(ToggleRow, {
+          testId: 'dock-chip',
           title: tr('optionDockChip'),
           description: tr('optionDockChipBody'),
           checked: chip,
           onChange: setChip,
         }),
         h(ToggleRow, {
+          testId: 'dock-follow',
           title: tr('optionDockFollow'),
           description: tr('optionDockFollowBody'),
           checked: follow,

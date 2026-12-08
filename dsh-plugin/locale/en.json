@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "UART panel",
-    "description": "Serial console inside DSH: connect a port, watch TX/RX frames live, filter them, send data and toggle modem signals, with a local Hub shared by the panel and the agent tools.",
-    "detail": "docs/DETAIL.md"
+    "title": "SerialKit",
+    "description": "Cross-harness Serial workbench (DSH plugin · Web console · MCP server): live frame tape, waveform plotter, highlight & binary field dissector, auto-responder, reset macros, and shared Agent tools.",
+    "detail": "locale/detail.en.md"
   }
 }

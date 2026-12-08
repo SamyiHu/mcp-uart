@@ -30,7 +30,7 @@ check('the platform package manifest declares os and cpu', () => {
     const manifestPath = join(out, key, 'package.json')
     assert(existsSync(manifestPath), `no manifest at ${manifestPath}`)
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
-    assert(manifest.name === `mcp-uart-uartd-${key}`, `unexpected name: ${manifest.name}`)
+    assert(manifest.name === `serialkit-uartd-${key}`, `unexpected name: ${manifest.name}`)
     assert(Array.isArray(manifest.os) && manifest.os[0] === process.platform, 'os field missing')
     assert(Array.isArray(manifest.cpu) && manifest.cpu[0] === process.arch, 'cpu field missing')
     const suffix = process.platform === 'win32' ? '.exe' : ''
@@ -45,7 +45,7 @@ check('the publish staging injects every optional dependency', () => {
   const manifest = JSON.parse(readFileSync('dist-publish/package.json', 'utf8'))
   const names = Object.keys(manifest.optionalDependencies ?? {})
   const expected = ['win32-x64', 'linux-x64', 'linux-arm64', 'darwin-x64', 'darwin-arm64']
-    .map((key) => `mcp-uart-uartd-${key}`)
+    .map((key) => `serialkit-uartd-${key}`)
   for (const name of expected) assert(names.includes(name), `missing optional dependency: ${name}`)
   for (const name of names) assert(manifest.optionalDependencies[name] === manifest.version, `${name} version mismatch`)
   rmSync('dist-publish', { recursive: true, force: true })

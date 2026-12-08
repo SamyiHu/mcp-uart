@@ -518,6 +518,7 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       { class: 'uart-head-actions' },
       refs.chip,
       refs.session,
+      el('span', { class: 'uart-vsep' }),
       el('a', {
         class: 'uart-link',
         href: externalUrl ?? apiUrl(''),
@@ -727,7 +728,7 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     },
   })
   refs.record = el('button', {
-    class: 'uart-button is-quiet is-compact uart-record-btn',
+    class: 'uart-button is-quiet is-compact uart-tool-btn uart-record-btn',
     type: 'button',
     'data-action': 'record-log',
     text: t('recordStart'),
@@ -833,7 +834,7 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
   refs.searchCount = el('span', { class: 'uart-search-count', text: '' })
 
   refs.rulesToggle = el('button', {
-    class: 'uart-button is-quiet is-compact',
+    class: 'uart-button is-quiet is-compact uart-tool-btn',
     type: 'button',
     'data-action': 'toggle-rules',
     text: t('rulesBtn'),
@@ -841,7 +842,7 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     onclick: () => toggleDrawer('rules'),
   })
   refs.responderToggle = el('button', {
-    class: 'uart-button is-quiet is-compact',
+    class: 'uart-button is-quiet is-compact uart-tool-btn',
     type: 'button',
     'data-action': 'toggle-responder',
     text: t('responderBtn'),
@@ -875,14 +876,12 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       refs.filterHex,
       refs.filterText,
       el('span', { class: 'uart-vsep' }),
-      refs.searchInput,
-      refs.searchPrev,
-      refs.searchNext,
-      refs.searchCount,
+      el('div', { class: 'uart-search-group' }, refs.searchInput, refs.searchCount, refs.searchPrev, refs.searchNext),
       el('span', { class: 'uart-spacer' }),
       refs.rulesToggle,
       refs.responderToggle,
       refs.record,
+      el('span', { class: 'uart-vsep' }),
       el(
         'details',
         { class: 'uart-menu' },
@@ -904,9 +903,11 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       'div',
       { class: 'uart-tape-row uart-tape-meta' },
       el('span', { class: 'uart-telemetry' }, refs.rateLabel, refs.tally),
+      el('span', { class: 'uart-vsep' }),
       refs.count,
       el('span', { class: 'uart-spacer' }),
       refs.addMark,
+      el('span', { class: 'uart-vsep' }),
       refs.deltaToggle,
       refs.hexToggle,
       el('label', { class: 'uart-toggle' }, refs.ascii, t('ascii')),
@@ -1752,6 +1753,15 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
         try { matched = new RegExp(rule.pattern, 'i').test(txt) } catch { matched = false }
       }
       if (!matched) continue
+      // Dual-instance guard (e.g. main panel + floating window both open):
+      // only let one console instance answer a given RX seq.
+      if (frame.seq !== undefined && frame.seq !== null) {
+        const seen = (window.__uartResponderSeen ??= new Set())
+        const key = `${apiBase}|${frame.seq}|${rule.id}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        if (seen.size > 256) seen.delete(seen.values().next().value)
+      }
       const fire = () => {
         if (!state.connected || !state.responder.enabled) return
         rule.hits = (rule.hits ?? 0) + 1
@@ -3421,6 +3431,10 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
   function startAuto() {
     if (!state.connected) { notify({ tone: 'info', text: t('autoNeedsConnection') }); return }
     if (state.sendText.length === 0) { notify({ tone: 'info', text: t('autoNeedsText') }); return }
+    const owners = (window.__uartAutoOwners ??= new Map())
+    const prevOwner = owners.get(apiBase)
+    if (typeof prevOwner === 'function' && prevOwner !== stopAuto) prevOwner()
+    owners.set(apiBase, stopAuto)
     state.auto.on = true
     state.auto.sent = 0
     const tick = async () => {
@@ -3437,6 +3451,8 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     syncAuto()
   }
   function stopAuto() {
+    const owners = window.__uartAutoOwners
+    if (owners && owners.get(apiBase) === stopAuto) owners.delete(apiBase)
     state.auto.on = false
     if (state.auto.timer) {
       window.clearInterval(state.auto.timer)
@@ -3712,7 +3728,7 @@ const ZH = {
   agentOwned: 'Agent 正在使用这条串口：面板只读监视，参数已锁定',
   stopMonitorAgent: '停止监视（不关闭 Agent 的串口）',
   owned: '面板会话',
-  offlineHint: '串口 Hub 未运行。让 Agent 调用一次串口工具，或在本机执行 npx mcp-uart-hub。',
+  offlineHint: '串口 Hub 未运行。让 Agent 调用一次串口工具，或在本机执行 npx serialkit-hub。',
   sectionPort: '串口',
   sectionSignal: '调制解调器信号',
   advanced: '高级参数',
@@ -3750,7 +3766,7 @@ const ZH = {
   emptyFilteredBody: '放宽过滤条件试试。',
   sendPlaceholder: '输入要发送的数据…',
   sendHint: 'Ctrl+Enter 发送',
-  searchPlaceholder: '在帧里搜索（文本或 HEX）',
+  searchPlaceholder: '搜索帧…',
   searchPrev: '上一个匹配',
   searchNext: '下一个匹配',
   searchHint: 'Ctrl+F 搜索 · Enter 下一个 · Esc 清除',
@@ -3980,7 +3996,7 @@ const EN = {
   agentOwned: 'The Agent is using this port: the panel is read-only and its settings are locked',
   stopMonitorAgent: "Stop monitoring (leave the Agent's port open)",
   owned: 'Panel session',
-  offlineHint: 'The serial hub is not running. Call any serial tool from the Agent, or run npx mcp-uart-hub locally.',
+  offlineHint: 'The serial hub is not running. Call any serial tool from the Agent, or run npx serialkit-hub locally.',
   sectionPort: 'Port',
   sectionSignal: 'Modem signals',
   advanced: 'Advanced',
@@ -4018,7 +4034,7 @@ const EN = {
   emptyFilteredBody: 'Try a looser filter.',
   sendPlaceholder: 'Type data to send…',
   sendHint: 'Ctrl+Enter sends',
-  searchPlaceholder: 'Search frames (text or HEX)',
+  searchPlaceholder: 'Search frames…',
   searchPrev: 'Previous match',
   searchNext: 'Next match',
   searchHint: 'Ctrl+F to search · Enter next · Esc clears',
@@ -4316,11 +4332,12 @@ const CSS = `
   color: var(--uart-text); font-weight: 600;
   border-bottom-color: var(--uart-text);
 }
-.uart-head-actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.uart-head-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .uart-chip {
   display: inline-flex; align-items: center; gap: 6px;
-  height: 22px; padding: 0 2px;
-  border: 0; background: transparent;
+  height: 22px; padding: 0 8px;
+  border: 1px solid var(--uart-border); border-radius: 999px;
+  background: var(--uart-sidebar);
   color: var(--uart-text-2);
   font-size: 11.5px; font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap;
 }
@@ -4330,8 +4347,9 @@ const CSS = `
 .uart-chip.is-online .uart-dot { background: var(--uart-ok); }
 .uart-chip.is-offline .uart-dot { background: var(--uart-danger); }
 .uart-link {
-  border: 0; background: transparent; padding: 2px 4px; border-radius: 4px;
-  color: var(--uart-text-2); font: inherit; font-size: 11.5px;
+  display: inline-flex; align-items: center; height: 24px; padding: 0 7px; border-radius: 5px;
+  border: 0; background: transparent;
+  color: var(--uart-text-2); font: inherit; font-size: 11.5px; font-weight: 500;
   cursor: pointer; text-decoration: none; white-space: nowrap;
   transition: color .12s ease, background-color .12s ease;
 }
@@ -4479,11 +4497,42 @@ const CSS = `
   background: var(--uart-surface);
 }
 .uart-tape-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.uart-tape-meta { gap: 10px; color: var(--uart-text-2); font-size: 11px; }
+.uart-tape-meta { gap: 8px; color: var(--uart-text-2); font-size: 11px; }
 .uart-vsep { width: 1px; height: 14px; background: var(--uart-border); flex: none; margin: 0 2px; }
 .uart-tape-head .uart-input { height: 25px; width: 106px; font-size: 11.5px; }
 .uart-tape-head .uart-select { height: 25px; width: auto; font-size: 11.5px; }
-.uart-tape-head .uart-search-input { width: 152px; }
+.uart-search-group {
+  display: inline-flex; align-items: center; height: 25px;
+  border: 1px solid var(--uart-border); border-radius: 6px;
+  background: var(--uart-surface); overflow: hidden;
+  transition: border-color .12s ease;
+}
+.uart-search-group:hover { border-color: var(--uart-border-strong); }
+.uart-search-group:focus-within { border-color: var(--uart-brand); }
+.uart-search-group .uart-search-input {
+  width: 118px; height: 23px; border: 0; border-radius: 0;
+  background: transparent; padding: 0 7px; font-size: 11.5px; outline: none;
+}
+.uart-search-group .uart-search-count { padding: 0 5px; font-size: 10.5px; font-family: var(--uart-mono); white-space: nowrap; }
+.uart-search-group .uart-button {
+  width: 22px; height: 23px; padding: 0; border: 0; border-radius: 0;
+  border-left: 1px solid var(--uart-border); color: var(--uart-text-2); font-size: 11px;
+}
+.uart-search-group .uart-button:hover:not(:disabled) { background: var(--uart-hover); color: var(--uart-text); }
+.uart-tool-btn {
+  height: 24px; padding: 0 8px; border-radius: 5px;
+  border: 1px solid var(--uart-border); background: var(--uart-sidebar);
+  color: var(--uart-text-2);
+}
+.uart-tool-btn:hover:not(:disabled) {
+  background: var(--uart-surface-2); color: var(--uart-text);
+  border-color: var(--uart-border-strong);
+}
+.uart-tool-btn.is-active-soft {
+  background: var(--uart-surface-2); color: var(--uart-text);
+  border-color: var(--uart-border-strong); font-weight: 600;
+}
+.uart-tape-meta .uart-button.is-compact { height: 22px; padding: 0 7px; font-size: 11px; }
 .uart-spacer { flex: 1 1 auto; }
 
 /* More actions popover menu */
@@ -4549,21 +4598,28 @@ const CSS = `
 
 /* Telemetry inline line (transparent, borderless, left-aligned) */
 .uart-rate { font-size: 11px; color: var(--uart-text-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.uart-rate.is-idle { opacity: 0.55; }
+.uart-rate.is-idle { opacity: 0.78; }
 .uart-telemetry {
-  display: inline-flex; align-items: center; gap: 12px;
+  display: inline-flex; align-items: center; gap: 10px;
   border: 0; background: transparent;
+  font-family: var(--uart-mono);
   font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap;
   color: var(--uart-text-2);
 }
-.uart-tally-group { display: inline-flex; align-items: center; gap: 12px; }
+.uart-tally-group { display: inline-flex; align-items: center; gap: 10px; }
 .uart-tally { display: inline-flex; align-items: center; gap: 5px; color: var(--uart-text); }
 .uart-tally::before { content: ''; width: 6px; height: 6px; border-radius: 50%; flex: none; }
 .uart-tally.is-rx::before { background: var(--uart-ok); }
 .uart-tally.is-tx::before { background: var(--uart-brand); }
-.uart-toggle { display: inline-flex; align-items: center; gap: 4px; color: var(--uart-text-2); font-size: 11px; cursor: pointer; user-select: none; }
-.uart-toggle input { margin: 0; accent-color: var(--uart-brand); }
-.uart-count { color: var(--uart-ink-3); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.uart-toggle {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 22px; padding: 0 5px; border-radius: 5px;
+  color: var(--uart-text-2); font-size: 11px; cursor: pointer; user-select: none;
+  transition: background-color .12s ease, color .12s ease;
+}
+.uart-toggle:hover { background: var(--uart-hover); color: var(--uart-text); }
+.uart-toggle input { margin: 0; accent-color: var(--uart-ink-strong); }
+.uart-count { font-family: var(--uart-mono); color: var(--uart-text-2); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .uart-search-count { font-size: 11px; color: var(--uart-text-2); font-variant-numeric: tabular-nums; }
 .uart-search-count.is-empty { color: var(--uart-danger); font-weight: 500; }
 
@@ -4958,11 +5014,12 @@ const CSS = `
 .uart-frame.has-hex.no-ascii,
 .uart-frame.no-hex.has-ascii { grid-template-columns: 84px 32px 42px minmax(0, 1fr); }
 .uart-hex-toggle {
-  font-size: 10.5px; color: var(--uart-text-2);
-  border: 1px solid var(--uart-border); background: var(--uart-surface);
-  border-radius: 4px; padding: 0 5px; height: 19px; line-height: 17px; cursor: pointer;
+  font-size: 11px; font-weight: 500; color: var(--uart-text-2);
+  border: 1px solid var(--uart-border); background: var(--uart-sidebar);
+  border-radius: 5px; padding: 0 7px; height: 22px; line-height: 20px; cursor: pointer;
+  transition: color .12s ease, background-color .12s ease, border-color .12s ease;
 }
-.uart-hex-toggle:hover { color: var(--uart-text); border-color: var(--uart-border-strong); }
+.uart-hex-toggle:hover { color: var(--uart-text); background: var(--uart-surface-2); border-color: var(--uart-border-strong); }
 .uart-hex-toggle.is-off { color: var(--uart-ink-3); text-decoration: line-through; background: transparent; }
 
 /* ── Container-driven responsive layout ─────────────────────────────────── */

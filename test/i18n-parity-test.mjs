@@ -8,7 +8,7 @@
  *
  *   node test/i18n-parity-test.mjs
  */
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 
 let failures = 0
 function check(name, fn) {
@@ -60,13 +60,18 @@ check('DSH client strings have the same keys in zh and en', () => {
 })
 
 check('plugin metadata files are paired', () => {
-  for (const dir of ['dsh-plugin/locale', 'dsh-plugin/tools/locale']) {
+  for (const dir of ['locale', 'dsh-plugin/locale', 'dsh-plugin/tools/locale']) {
     const zh = JSON.parse(readFileSync(`${dir}/zh.json`, 'utf8'))
     const en = JSON.parse(readFileSync(`${dir}/en.json`, 'utf8'))
     assert(zh.meta?.title && en.meta?.title, `${dir}: missing meta.title`)
     assert(zh.meta?.description && en.meta?.description, `${dir}: missing meta.description`)
     // A title that is identical in both languages is almost always a missed translation.
     assert(zh.meta.title !== en.meta.title, `${dir}: title is identical in zh and en`)
+    for (const meta of [zh.meta, en.meta]) {
+      if (meta.detail !== undefined) {
+        assert(existsSync(meta.detail), `${dir}: declared meta.detail "${meta.detail}" does not exist relative to package root`)
+      }
+    }
   }
 })
 

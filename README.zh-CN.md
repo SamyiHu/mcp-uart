@@ -1,6 +1,6 @@
-# mcp-uart
+# SerialKit (`serialkit`)
 
-给 AI 用的串口控制台和 MCP 服务——Agent 操作串口的同时，你能实时看到每一个字节。
+跨端串口工作台与 AI MCP 服务——支持 DSH 插件、独立 Web 控制台与任意 MCP 客户端，Agent 操作串口的同时实时查看帧带、波形与协议解码。
 
 [English](README.md)
 
@@ -15,16 +15,22 @@
 ## 安装
 
 ```bash
-npm install -g mcp-uart
+npm install -g serialkit
+```
+
+DSH（DeepSeek Harness）内安装：
+
+```bash
+dsh plugin --profile desktop add serialkit
 ```
 
 守护进程按平台拆成小包（`optionalDependencies`），**安装时不编译**。
 
 | 平台 | 包 |
 |---|---|
-| Windows x64 | `mcp-uart-uartd-win32-x64` |
-| Linux x64 / arm64（静态） | `mcp-uart-uartd-linux-*` |
-| macOS Intel / Apple Silicon | `mcp-uart-uartd-darwin-*` |
+| Windows x64 | `serialkit-uartd-win32-x64` |
+| Linux x64 / arm64（静态） | `serialkit-uartd-linux-*` |
+| macOS Intel / Apple Silicon | `serialkit-uartd-darwin-*` |
 
 从源码安装：`npm run build && npm run build:rust`。
 
@@ -35,7 +41,7 @@ Linux 需要串口权限：`sudo usermod -aG dialout $USER`，重新登录后生
 ```json
 {
   "mcpServers": {
-    "uart": { "command": "mcp-uart", "args": [] }
+    "serial": { "command": "serialkit", "args": [] }
   }
 }
 ```
@@ -43,7 +49,7 @@ Linux 需要串口权限：`sudo usermod -aG dialout $USER`，重新登录后生
 只要浏览器控制台、不用 MCP 客户端：
 
 ```bash
-mcp-uart-hub --port 8787     # 打开 http://127.0.0.1:8787
+serialkit-hub --port 8787     # 打开 http://127.0.0.1:8787
 ```
 
 ## 工具

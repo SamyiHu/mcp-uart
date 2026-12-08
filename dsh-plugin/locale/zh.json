@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "串口面板",
-    "description": "DSH 内置串口调试台：连接串口、实时查看 TX/RX 帧、过滤、发送数据、切换调制解调器信号，并在后台启动本地 Hub 供面板与 Agent 工具共用。",
-    "detail": "docs/DETAIL.md"
+    "title": "SerialKit 串口工作台",
+    "description": "跨端串口工作台（DSH 插件 · Web 控制台 · MCP 服务）：实时帧带、多通道波形图、高亮与二进制字段解码、自动应答、复位宏，与 Agent 共用同一串口会话。",
+    "detail": "locale/detail.zh.md"
   }
 }

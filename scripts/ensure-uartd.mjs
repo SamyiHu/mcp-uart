@@ -2,7 +2,7 @@
 /**
  * Resolve the native `uartd` binary for this platform.
  *
- *   1. The optional platform package (`mcp-uart-uartd-<os>-<arch>`) — the way a
+ *   1. The optional platform package (`serialkit-uartd-<os>-<arch>`) — the way a
  *      normal `npm install` delivers a working binary.
  *   2. A vendored binary in this repo under `bin/<os>-<arch>/`.
  *   3. Build from `rust/` with cargo (developer fallback).
@@ -18,7 +18,7 @@ import { spawnSync } from 'node:child_process'
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const key = `${process.platform}-${process.arch}`
-const PLATFORM_PACKAGE = `mcp-uart-uartd-${key}`
+const PLATFORM_PACKAGE = `serialkit-uartd-${key}`
 const VENDORED = {
   'win32-x64': 'bin/win32-x64/uartd.exe',
   'linux-x64': 'bin/linux-x64/uartd',

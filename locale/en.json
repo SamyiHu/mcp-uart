@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "SerialKit",
+    "description": "Cross-harness Serial workbench (DSH plugin · Web console · MCP server): live frame tape, waveform plotter, highlight & binary field dissector, auto-responder, reset macros, and shared Agent tools.",
+    "detail": "locale/detail.en.md"
+  }
+}

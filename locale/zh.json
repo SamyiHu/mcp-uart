@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "SerialKit 串口工作台",
+    "description": "跨端串口工作台（DSH 插件 · Web 控制台 · MCP 服务）：实时帧带、多通道波形图、高亮与二进制字段解码、自动应答、复位宏，与 Agent 共用同一串口会话。",
+    "detail": "locale/detail.zh.md"
+  }
+}

@@ -3,7 +3,7 @@
  * Build the per-platform npm package that carries the native daemon.
  *
  * npm can only install one binary per package, so each OS/arch pair gets its
- * own tiny package (`mcp-uart-uartd-<platform>-<arch>`) declared as an
+ * own tiny package (`serialkit-uartd-<platform>-<arch>`) declared as an
  * optionalDependency of the host package. npm skips the ones whose `os`/`cpu`
  * do not match, and `scripts/ensure-uartd.mjs` resolves the installed one.
  *
@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url'
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const key = `${process.platform}-${process.arch}`
 const suffix = process.platform === 'win32' ? '.exe' : ''
-const PKG_NAME = `mcp-uart-uartd-${key}`
+const PKG_NAME = `serialkit-uartd-${key}`
 
 function argValue(flag) {
   const index = process.argv.indexOf(flag)
