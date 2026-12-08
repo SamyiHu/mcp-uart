@@ -27,10 +27,29 @@ const version = pkg.version
 if (existsSync(OUT)) rmSync(OUT, { recursive: true, force: true })
 mkdirSync(OUT, { recursive: true })
 
-for (const entry of ['dist', 'bin', 'scripts/ensure-uartd.mjs', 'README.md', 'README.zh-CN.md', 'LICENSE']) {
+const STAGE_ENTRIES = [
+  'dist',
+  'bin',
+  'scripts/ensure-uartd.mjs',
+  'README.md',
+  'README.zh-CN.md',
+  'LICENSE',
+  'dsh-plugin/index.js',
+  'dsh-plugin/hub-host.js',
+  'dsh-plugin/client.js',
+  'dsh-plugin/cordis.patch.yml',
+  'dsh-plugin/icon.svg',
+  'dsh-plugin/locale',
+  'dsh-plugin/tools',
+  'dsh-plugin/docs/DETAIL.md',
+]
+
+for (const entry of STAGE_ENTRIES) {
   const from = join(ROOT, entry)
   if (!existsSync(from)) continue
-  cpSync(from, join(OUT, entry), { recursive: true })
+  const to = join(OUT, entry)
+  mkdirSync(dirname(to), { recursive: true })
+  cpSync(from, to, { recursive: true })
 }
 
 const optionalDependencies = {}
@@ -42,6 +61,13 @@ const manifest = {
   // The host package itself is platform independent.
   os: undefined,
   cpu: undefined,
+}
+// All assets and dsh-plugin/client.js are already built and copied into
+// dist-publish/; drop `prepare` so `npm pack ./dist-publish` does not try
+// to re-run `npm run build` inside the staged directory (which has no src/).
+if (manifest.scripts) {
+  manifest.scripts = { ...manifest.scripts }
+  delete manifest.scripts.prepare
 }
 delete manifest.os
 delete manifest.cpu

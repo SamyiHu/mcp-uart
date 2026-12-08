@@ -22,28 +22,28 @@
 
 目标：**DSH 里看不到 MCP 工具，只有专用工具 + 页面；外部用户继续用 MCP。**
 
-## 2. 参照物：visio 插件
+## 2. 参考模式：DSH 原生工具注册
 
-`dsh-visio` 已经是这个模式的实例（已核实其源码 `index.js` / `client.js`）：
+DSH 原生插件可直接通过 `ctx.tools.register()` 注册工具（非 MCP 桥接）：
 
 - 工具用 `ctx.tools.register()` **直接注册为 Agent 工具**，不是 MCP：
   ```js
   tools.register({
-    name: 'visio',
+    name: 'example_tool',
     parameters: { action: { enum: [...30+ 项] }, path: {...}, ... },
     output: { schema: {...} },
     execute: (args) => { switch (args.action) { ... } },
   })
   ```
-  30 多种操作合成**一个工具**，靠 `action` 枚举分派。
+  同类操作合成精简工具，靠 `action` 枚举分派。
 - 开关叫 `agentTool`：
   - patch 里 `config.agentTool: true`（默认）
-  - 面板头部有 `Agent 开/关` 按钮 → `POST /dsh-visio/agent {enabled}`
+  - 可选通过服务端接口 `POST /<plugin>/agent {enabled}` 切换
   - Host 的 `syncAgentTool()` 调 `register()` 返回的 disposer 实现**运行时**注册/卸载
   - 选择持久化在 `~/.dsh`
 
-**本设计与 visio 的唯一分歧：开关位置。**
-visio 把开关放在面板头部；本设计把开关放在**设置页**（`settings.section` 的
+**本设计的开关位置：**
+本设计把开关放在**设置页**（`settings.section` 的
 「串口控制台」与 `settings.plugins.tab` 的插件页，两处同一组件），因为工具权限
 属于配置而非面板状态，且与现有的「底栏状态条」「自动滚到最新」「数据解码」
 三个开关归在一起。功能行为一致：运行时注册/卸载，无需重启。
@@ -103,7 +103,7 @@ dsh-plugin/                      一个 bundle
 
 ## 5. 专用工具（少数分组，推荐 3 个）
 
-不做 visio 式的单工具（40+ 属性 schema 可读性差），也不保留 28 个。分 3 个：
+不做单一大工具（40+ 属性 schema 可读性差），也不保留 28 个。分 3 个：
 
 | 工具 | 覆盖 | 对应现有 MCP 工具 |
 |---|---|---|

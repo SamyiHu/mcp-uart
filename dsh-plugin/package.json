@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-uart",
-  "version": "0.2.1",
+  "version": "2.0.2",
   "private": true,
   "type": "module",
   "description": "Serial panel + DSH-native agent tools for DeepSeek Harness: one bundle owns the local Hub, the panel/orb/dock console, and three grouped UART tools (uart_serial / uart_orchestrator / uart_view).",
@@ -18,8 +18,6 @@
     "hub-host.js",
     "client.js",
     "cordis.patch.yml",
-    "DESIGN-floating-bubble.md",
-    "DESIGN-dual-mode-tools.md",
     "locale/*.json",
     "docs/DETAIL.md",
     "icon.svg",

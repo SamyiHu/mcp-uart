@@ -1,0 +1,49 @@
+{
+  "format": 1,
+  "title": {
+    "en": "MCP UART",
+    "zh": "串口调试"
+  },
+  "plugins": [
+    {
+      "name": "mcp-uart",
+      "title": {
+        "en": "Serial Console",
+        "zh": "串口调试"
+      },
+      "description": {
+        "en": "Serial port workbench, waveform plotter, protocol rules, and agent tools inside DSH.",
+        "zh": "在 DSH 里直接调试串口：实时帧带、波形图、高亮与解码规则、自动应答及串口 Agent 工具。"
+      },
+      "icon": "https://raw.githubusercontent.com/SamyiHu/mcp-uart/master/dsh-plugin/icon.svg",
+      "author": "SamyiHu",
+      "homepage": "https://github.com/SamyiHu/mcp-uart",
+      "repository": {
+        "url": "https://github.com/SamyiHu/mcp-uart"
+      },
+      "metadata": {
+        "category": "tools",
+        "keywords": [
+          "serial",
+          "uart",
+          "mcp",
+          "modbus",
+          "embedded"
+        ]
+      },
+      "versions": [
+        {
+          "version": "2.0.2",
+          "publishTimestamp": 1796693300,
+          "source": {
+            "type": "npm",
+            "package": "mcp-uart"
+          },
+          "engines": {
+            "dsh": ">=0.2.1-rc.1 <0.3.0-0"
+          }
+        }
+      ]
+    }
+  ]
+}

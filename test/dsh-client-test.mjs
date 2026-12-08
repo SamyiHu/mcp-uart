@@ -109,7 +109,7 @@ vm.runInContext(read('dsh-plugin/client.js'), sandbox, { filename: 'dsh-plugin/c
 
 check('client.js is a single loaded module with no dynamic import', () => {
   assert.ok(loaded, 'window.__ModuleLoader__.load was never called')
-  assert.equal(loaded.id, '@local/dsh-uart')
+  assert.equal(loaded.id, 'mcp-uart')
   assert.ok(!/\bimport\s*\(/.test(read('dsh-plugin/client.js')), 'dynamic import() would be refused on dsh-app://')
 })
 

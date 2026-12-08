@@ -1,9 +1,18 @@
 {
   "name": "mcp-uart",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "Serial Port MCP Server for AI agents — structured tools, orchestrator_sequence orchestrator, Hub UI, profile-driven Orchestrator runner",
   "main": "bin/mcp-uart.mjs",
   "type": "module",
+  "exports": {
+    ".": "./dsh-plugin/index.js",
+    "./client": "./dsh-plugin/client.js",
+    "./locale/*.json": "./dsh-plugin/locale/*.json",
+    "./icon": "./dsh-plugin/icon.svg",
+    "./tools": "./dsh-plugin/tools/index.js",
+    "./tools/locale/*.json": "./dsh-plugin/tools/locale/*.json",
+    "./tools/icon": "./dsh-plugin/tools/icon.svg"
+  },
   "bin": {
     "mcp-uart": "bin/mcp-uart.mjs",
     "mcp-uart-hub": "bin/mcp-uart-hub.mjs",
@@ -37,10 +46,62 @@
     "LICENSE",
     "bin",
     "scripts/ensure-uartd.mjs",
-    "README.zh-CN.md"
+    "README.zh-CN.md",
+    "dsh-plugin/index.js",
+    "dsh-plugin/hub-host.js",
+    "dsh-plugin/client.js",
+    "dsh-plugin/cordis.patch.yml",
+    "dsh-plugin/icon.svg",
+    "dsh-plugin/locale",
+    "dsh-plugin/tools",
+    "dsh-plugin/docs/DETAIL.md"
   ],
+  "engines": {
+    "node": ">=18",
+    "dsh": ">=0.2.1-rc.1 <0.3.0-0"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./dsh-plugin/cordis.patch.yml"
+    },
+    "engines": {
+      "dsh": ">=0.2.1-rc.1 <0.3.0-0"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-theme"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh": "^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.1 || ^0.2.2-rc.1",
+    "@deepseek-ai/dsh-client-locale": ">=0.1.7-rc.2 <0.3.0-0",
+    "@deepseek-ai/dsh-client-ui-theme": ">=0.1.7-rc.2 <0.3.0-0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-locale": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-ui-theme": {
+      "optional": true
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SamyiHu/mcp-uart.git"
+  },
+  "homepage": "https://github.com/SamyiHu/mcp-uart#readme",
   "keywords": [
     "mcp",
+    "dsh",
+    "dsh-plugin",
     "serial",
     "uart",
     "serialport",
@@ -50,6 +111,6 @@
     "iot",
     "ai-agent"
   ],
-  "author": "",
+  "author": "SamyiHu",
   "license": "MIT"
 }

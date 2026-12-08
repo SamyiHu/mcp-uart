@@ -14,7 +14,7 @@
  * window on `shell.overlay`; the choice persists per client.
  */
 window.__ModuleLoader__.load({
-  id: '@local/dsh-uart',
+  id: 'mcp-uart',
   factory(require) {
     const React = require('react')
     const h = React.createElement
@@ -5050,7 +5050,7 @@ window.__ModuleLoader__.load({
     .uart-root.is-tiny .uart-head-actions .uart-link { font-size: 10.5px; }
     `
 
-    const NS = '@local/dsh-uart'
+    const NS = 'mcp-uart'
     const PANEL_ID = 'uart'
     const FLOAT_ID = 'uart-float'
     const DOCK_ID = 'uart-dock'
@@ -5097,7 +5097,7 @@ window.__ModuleLoader__.load({
     /**
      * Whether the compact status chip sits in the composer dock row.
      *
-     * Independent of `placement`: like the oscilloscope chip it can sit in the
+     * Independent of `placement`: it can sit in the
      * bottom row while the console itself lives in the panel or the orb, and it
      * can be switched off entirely for people who do not want a permanent row.
      */
@@ -5800,7 +5800,7 @@ window.__ModuleLoader__.load({
     /**
      * Status chip + expandable console in the composer dock.
      *
-     * The chip is ALWAYS present (like the oscilloscope chip in the same row):
+     * The chip is ALWAYS present in the composer status row:
      * it answers "is the link alive" at a glance without owning screen space.
      * Clicking it opens a compact receive card; 展开 moves the console here.
      */
@@ -6145,7 +6145,7 @@ window.__ModuleLoader__.load({
             },
           },
           // The serial mark, not a bare dot: the row must read as "serial" at a
-          // glance, the same way the oscilloscope chip carries its own glyph.
+          // glance via its own serial glyph.
           h('span', { style: { display: 'flex', flex: 'none', color: 'var(--dsw-alias-brand-primary)' } }, h(UartIcon, { size: 12 })),
           dot,
           h(

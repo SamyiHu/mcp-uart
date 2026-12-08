@@ -27,7 +27,7 @@
 
 ## 1. 目标
 
-把现在的「一整块悬浮窗」改成参考 Visio 气泡的三段式：
+把现在的「一整块悬浮窗」改成三段式悬浮气泡：
 
 ```
 平时        鼠标碰到        点击
@@ -75,7 +75,7 @@ click 圆球/胶囊                    →  window（写 float-state='window'）
 | 胶囊 | 高 40px，`border-radius:999px`，`padding:0 14px`，gap 8px；图标 16px + 文字 12px/600 + 右侧 `›` 箭头；同一底色/边框/阴影 |
 | 过渡 | `width / opacity / transform` 150ms ease；圆球→胶囊只做宽度与文字淡入，不要位移 |
 | 完整窗 | 完全沿用现有 `FloatingWindow` 样式，不改 |
-| 默认位置 | 右下避让：距右 24px、距底 96px（避开 DSH 右下角已有的 Visio 气泡与系统 toast），clamp 在视口内 |
+| 默认位置 | 右下避让：距右 24px、距底 96px（避开 DSH 右下角已有的其他浮标与系统 toast），clamp 在视口内 |
 
 ## 4. 交互细则
 

@@ -114,19 +114,23 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Build host package
-        run: npm run build
+      - name: Build host package & pack npm tarball
+        run: |
+          npm run build
+          npm run prepare:publish
+          npm pack ./dist-publish --pack-destination dist
 
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
 
-      - name: Attach binaries to the release
+      - name: Attach binaries and tarball to the release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             artifacts/*/uartd-*.zip
             artifacts/*/uartd-*.tar.gz
+            dist/mcp-uart-*.tgz
           generate_release_notes: true
           fail_on_unmatched_files: true
 

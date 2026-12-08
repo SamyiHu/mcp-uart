@@ -1,4 +1,4 @@
-# 串口面板 + 串口工具（同一 bundle 的两行，对应 billion-context 那种子路径写法）
+# 串口面板 + 串口工具（同一 bundle 的两行子路径入口）
 #
 # 行 1 local-uart       name 指向包本身：面板 + 本地 Hub
 # 行 2 local-uart-tools name 指向包的 ./tools 子路径：三个分组工具
@@ -7,11 +7,11 @@
 # 外部（非 DSH）用户用 mcp-uart（原生 uartd daemon），那是独立进程，与本 bundle 无关。
 - insert:
     - id: local-uart
-      name: '@local/dsh-uart'
+      name: 'mcp-uart'
       config:
         agentTool: true
 - insert:
     - id: local-uart-tools
-      name: '@local/dsh-uart/tools'
+      name: 'mcp-uart/tools'
       config:
         enabled: true
